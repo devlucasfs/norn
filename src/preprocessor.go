@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -11,21 +13,22 @@ import (
 	"strings"
 )
 
-const semicolonError = "An expression need be finished with a ;"
+const (
+	semicolonError = "An expression need be finished with a ;"
 
-type EnumValue struct {
-	Value      int64
-	Expression string
-	IsExpr     bool
-}
+	// Trava contra @define/@match/@for recursivos (cada expansão reinicia a varredura).
+	maxExpansions = 100000
+	maxLoopSize   = 1 << 20
+)
 
 // Exports guarda o que um arquivo marcou com `our`: é o que sobrevive ao pop
 // e fica acessível, pelo namespace, para quem importa a lib.
 // Sub guarda os namespaces de `extend lib.a.b { our ... }`.
 type Exports struct {
 	Name    string // nome da lib (vazio no arquivo principal)
+	ID      string // nome real (uuid de 64 bits em hex) do tipo da lib
 	Defines map[string]string
-	Enums   map[string]map[string]EnumValue
+	Macros  map[string]*Macro
 	Sub     map[string]*Exports
 }
 
@@ -33,7 +36,7 @@ func newExports(name string) *Exports {
 	return &Exports{
 		Name:    name,
 		Defines: map[string]string{},
-		Enums:   map[string]map[string]EnumValue{},
+		Macros:  map[string]*Macro{},
 		Sub:     map[string]*Exports{},
 	}
 }
@@ -43,22 +46,24 @@ var (
 
 	// Estado com escopo: resolveScoped salva e restaura (o "pop").
 	Defines    = map[string]string{}
-	Enums      = map[string]map[string]EnumValue{}
-	nsLibs     = map[string]*Exports{} // libs importadas neste escopo, por nome
-	ourExports = newExports("")        // destino dos `our` neste escopo
-	curNS      []string                // namespace do `extend` em que o Runner está
+	Macros     = map[string]*Macro{}
+	Matches    = map[string][]*MatchRule{} // regras de @match, por token âncora
+	nsLibs     = map[string]*Exports{}     // libs importadas neste escopo, por uuid
+	ourExports = newExports("")            // destino dos `our` neste escopo
+	curNS      []string                    // namespace do `extend` em que o Runner está
 
 	// Estado global da compilação.
 	alreadyDidImport []string
 	libCache         = map[string]*Exports{} // libs já resolvidas, por caminho
+	usedIDs          = map[string]bool{}
+	expansions       int
 
 	pragmaAlways = regexp.MustCompile(`^@pragma\s+always$`)
 	outsideDown  = regexp.MustCompile(`^@outside\s+down(\s|\{|;|$)`)
 	outsideUp    = regexp.MustCompile(`^@outside(\s|\{|;|$)`)
 
-	// Tokens depois dos quais um identificador nunca é trocado por um define.
-	// Enums usam outra regra: só são ignorados depois de ".".
-	noDefineAfter = []string{"using", "ns_using", "const", "extend", "."}
+	// Tokens depois dos quais um identificador nunca é trocado por um define/macro.
+	noDefineAfter = []string{"using", "ns_using", "const", "."}
 
 	errSemi        = errors.New(semicolonError)
 	errImport      = parenErr("import")
@@ -66,8 +71,9 @@ var (
 	errConstName   = errors.New("A const need an identifier.")
 	errNamespaceID = errors.New("@import namespace needs an identifier after '.'")
 	errConstMember = errors.New("A const value needs an identifier after '.'")
-	errEnumParen   = errors.New("An enum declaration needs parentheses.")
-	errEnumIdent   = errors.New("Expected an identifier inside enum.")
+	errDefineName  = errors.New("@define needs an identifier as its name.")
+	errMatch       = errors.New("@match needs two blocks: @match { pattern } { template }")
+	errForSep      = errors.New("@for: 'sep' needs a string.")
 )
 
 // ---------------------------------------------------------------- helpers
@@ -91,6 +97,26 @@ func span(t Token, n int) Token {
 	return t
 }
 
+// replaceKeep é o replace das expansões/reduções de macro: mantém as linhas do
+// resto do arquivo onde estavam no arquivo base.
+//   - encolheu (o trecho tinha mais linhas que o código novo): completa com
+//     quebras de linha, então a linha física já fica certa, sem depender do lexer;
+//   - cresceu (o código novo tem mais linhas): termina com ` @addlines -N`, e o
+//     lexer soma -N ao contador de linhas dali em diante.
+//
+// Usa Token.Line: a diferença entre o primeiro e o último token do trecho.
+func replaceKeep(file *CarlaFile, start, end Token, code string) {
+	delta := (int(end.Line) - int(start.Line)) - strings.Count(code, "\n")
+
+	switch {
+	case delta > 0:
+		code += strings.Repeat("\n", delta)
+	case delta < 0:
+		code += " @addlines " + strconv.Itoa(delta) + " "
+	}
+	replace(file, start, end, code)
+}
+
 func peek(file *CarlaFile) Token {
 	t := file.Next()
 	file.Back(t)
@@ -103,6 +129,14 @@ func expectValue(file *CarlaFile) Token {
 	return AssertExpect(file, nil, KIdentifier, KString, KInteger, KBool, KNil, KFloat)
 }
 
+func expectLex(file *CarlaFile, lex string, err error) Token {
+	t := file.Next()
+	if t.Lex != lex {
+		DefaultOutputs.Fatal(err)
+	}
+	return t
+}
+
 // parenString lê `( "texto" )` e devolve o token da string.
 func parenString(file *CarlaFile, err error) Token {
 	AssertExpect(file, err, KLeftParen)
@@ -111,20 +145,642 @@ func parenString(file *CarlaFile, err error) Token {
 	return str
 }
 
+func bump(what string) {
+	if expansions++; expansions > maxExpansions {
+		fatalf("%s: expansion limit (%d) exceeded, is something recursive?", what, maxExpansions)
+	}
+}
+
+// newNamespaceID gera o nome do tipo de um namespace: 64 bits aleatórios em
+// hexadecimal. O "_" na frente existe só porque um identificador não pode
+// começar com dígito.
+func newNamespaceID() string {
+	for {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			fatalf("can't generate a namespace id: %v", err)
+		}
+
+		id := "_" + hex.EncodeToString(b[:])
+		if !usedIDs[id] {
+			usedIDs[id] = true
+			return id
+		}
+	}
+}
+
+// ---------------------------------------------------------------- tokens
+
+func isOpen(s string) bool  { return s == "(" || s == "[" || s == "{" }
+func isClose(s string) bool { return s == ")" || s == "]" || s == "}" }
+
+func isDollarName(t Token) bool { return len(t.Lex) > 1 && t.Lex[0] == '$' }
+
+func wordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
+}
+
+// glued diz se b começa exatamente onde a termina (sem espaço no meio).
+func glued(a, b Token) bool { return b.Col == a.Col+uint64(len(a.Lex)) }
+
+var mergeable = map[string]bool{
+	"::": true, "->": true, "=>": true, "..": true, "..=": true, "...": true, "##": true,
+}
+
+// normalize cola de volta os símbolos que o lexer possa ter separado
+// (`::`, `->`, `..`, `..=`, `##`) e junta `$` + identificador em um token só.
+func normalize(in []Token) []Token {
+	out := make([]Token, 0, len(in))
+	for _, t := range in {
+		if n := len(out); n > 0 && glued(out[n-1], t) {
+			last := out[n-1]
+
+			if mergeable[last.Lex+t.Lex] {
+				out[n-1].Lex += t.Lex
+				continue
+			}
+			if last.Lex == "$" && t.Kind == KIdentifier {
+				out[n-1].Lex += t.Lex
+				out[n-1].Kind = KIdentifier
+				continue
+			}
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// emitter monta código a partir de pedaços, só colocando espaço onde precisa
+// (dois tokens colados no fonte continuam colados, exceto palavra com palavra).
+// `$x` colado em outra coisa cola o resultado (x$i -> x4), assim como `##`.
+type emitter struct {
+	b       strings.Builder
+	prevSrc Token
+	prev    string
+	started bool
+	paste   bool
+}
+
+func (e *emitter) putSpan(text string, first, last Token) {
+	if text == "" {
+		return
+	}
+
+	if e.started && !e.paste {
+		space := true
+		if glued(e.prevSrc, first) {
+			force := isDollarName(first) || isDollarName(e.prevSrc)
+			space = !force && wordByte(e.prev[len(e.prev)-1]) && wordByte(text[0])
+		}
+		if space {
+			e.b.WriteByte(' ')
+		}
+	}
+
+	e.b.WriteString(text)
+	e.prev, e.prevSrc, e.started, e.paste = text, last, true, false
+}
+
+func (e *emitter) put(text string, src Token) { e.putSpan(text, src, src) }
+
+// tight escreve text sem espaço antes (separadores de repetição).
+func (e *emitter) tight(text string) {
+	e.b.WriteString(text)
+	if text != "" {
+		e.prev, e.started, e.paste = text, true, false
+	}
+	e.prevSrc = Token{Col: ^uint64(0)}
+}
+
+func joinTokens(toks []Token) string {
+	var e emitter
+	for _, t := range toks {
+		e.put(t.Lex, t)
+	}
+	return e.b.String()
+}
+
+// readGroup lê tokens até o fecho que casa com open (já consumido).
+func readGroup(file *CarlaFile, open Token) ([]Token, Token) {
+	closeLex := map[string]string{"(": ")", "[": "]", "{": "}"}[open.Lex]
+
+	var toks []Token
+	for depth := 1; ; {
+		t := file.Next()
+
+		switch {
+		case t.Kind == KEOF:
+			fatalf("unterminated '%s'", open.Lex)
+		case t.Lex == open.Lex:
+			depth++
+		case t.Lex == closeLex:
+			if depth--; depth == 0 {
+				return toks, t
+			}
+		}
+		toks = append(toks, t)
+	}
+}
+
+// readUntilSemi lê tokens até um ';' fora de qualquer (), [] ou {}.
+func readUntilSemi(file *CarlaFile) ([]Token, Token) {
+	var toks []Token
+	depth := 0
+
+	for {
+		t := file.Next()
+
+		switch {
+		case t.Kind == KEOF:
+			DefaultOutputs.Fatal(errSemi)
+		case isOpen(t.Lex):
+			depth++
+		case isClose(t.Lex):
+			depth--
+		case t.Lex == ";" && depth <= 0:
+			return toks, t
+		}
+		toks = append(toks, t)
+	}
+}
+
+// splitTop divide por vírgulas fora de agrupamentos. Um item que começa com `|`
+// é uma tupla e vai até o próximo `|` (as vírgulas de dentro não dividem).
+func splitTop(toks []Token) [][]Token {
+	var parts [][]Token
+	var cur []Token
+	depth, inTuple := 0, false
+
+	for _, t := range toks {
+		switch {
+		case inTuple:
+			inTuple = t.Lex != "|"
+		case len(cur) == 0 && depth == 0 && t.Lex == "|":
+			inTuple = true
+		case isOpen(t.Lex):
+			depth++
+		case isClose(t.Lex):
+			depth--
+		case t.Lex == "," && depth == 0:
+			if len(cur) > 0 {
+				parts = append(parts, cur)
+			}
+			cur = nil
+			continue
+		}
+		cur = append(cur, t)
+	}
+
+	if len(cur) > 0 {
+		parts = append(parts, cur)
+	}
+	return parts
+}
+
+// ---------------------------------------------------------------- stream com backtracking
+
+// fileStream lê tokens do arquivo com lookahead ilimitado. Ao terminar é
+// obrigatório chamar Commit (o arquivo fica logo depois do último token
+// consumido) ou Abort (o arquivo volta para onde estava).
+type fileStream struct {
+	file  *CarlaFile
+	buf   []Token
+	marks []func() // marks[k] restaura o arquivo para "depois de k tokens"
+	idx   int
+}
+
+func snapshot(file *CarlaFile) func() {
+	pos, line := file.Position, file.Line
+	return func() { file.Position, file.Line = pos, line }
+}
+
+func newFileStream(file *CarlaFile) *fileStream {
+	return &fileStream{file: file, marks: []func(){snapshot(file)}}
+}
+
+func (s *fileStream) Peek() Token {
+	for len(s.buf) <= s.idx {
+		s.buf = append(s.buf, s.file.Next())
+		s.marks = append(s.marks, snapshot(s.file))
+	}
+	return s.buf[s.idx]
+}
+
+func (s *fileStream) Next() Token {
+	t := s.Peek()
+	if t.Kind != KEOF {
+		s.idx++
+	}
+	return t
+}
+
+func (s *fileStream) Mark() int   { return s.idx }
+func (s *fileStream) Reset(i int) { s.idx = i }
+func (s *fileStream) Commit()     { s.marks[s.idx]() }
+func (s *fileStream) Abort()      { s.marks[0]() }
+
+// Last devolve o último token consumido.
+func (s *fileStream) Last() (Token, bool) {
+	if s.idx == 0 {
+		return Token{}, false
+	}
+	return s.buf[s.idx-1], true
+}
+
+// group consome um agrupamento inteiro, delimitadores incluídos.
+func (s *fileStream) group() ([]Token, bool) {
+	toks := []Token{s.Next()}
+
+	for depth := 1; depth > 0; {
+		t := s.Next()
+		if t.Kind == KEOF {
+			return nil, false
+		}
+
+		toks = append(toks, t)
+		if isOpen(t.Lex) {
+			depth++
+		} else if isClose(t.Lex) {
+			depth--
+		}
+	}
+	return toks, true
+}
+
+var terminators = map[string]bool{",": true, ";": true, ")": true, "]": true, "}": true}
+
+// run consome tokens até um terminador (ou stop) fora de agrupamentos.
+func (s *fileStream) run(stops map[string]bool) []Token {
+	var toks []Token
+
+	for {
+		t := s.Peek()
+		if t.Kind == KEOF || stops[t.Lex] || terminators[t.Lex] {
+			return toks
+		}
+
+		if isOpen(t.Lex) {
+			g, ok := s.group()
+			if !ok {
+				return toks
+			}
+			toks = append(toks, g...)
+			continue
+		}
+		toks = append(toks, s.Next())
+	}
+}
+
+// ---------------------------------------------------------------- tipos de fragmento
+
+// Spec descreve o que um argumento (ou binding de @match) aceita:
+//
+//	identifier, literal, string, int, token, tt, block, type, expr, any
+//	|literal, expr|   tupla
+//	[]T               variadico: zero ou mais T separados por vírgula
+type Spec struct {
+	Kind  string
+	Tuple bool
+	Elems []Spec
+	Item  *Spec
+}
+
+var kinds = map[string]bool{
+	"identifier": true, "literal": true, "string": true, "int": true, "token": true,
+	"tt": true, "block": true, "type": true, "expr": true, "any": true,
+}
+
+func parseSpec(s *fileStream, inTuple bool) Spec {
+	t := s.Next()
+
+	switch {
+	case t.Lex == "[]" || t.Lex == "[":
+		if inTuple {
+			fatalf("a variadic ([]T) can't be inside a tuple")
+		}
+		if t.Lex == "[" && s.Next().Lex != "]" {
+			fatalf("expected ']' after '['")
+		}
+
+		item := Spec{Kind: "any"}
+		if n := s.Peek(); n.Kind == KIdentifier || n.Lex == "|" || n.Lex == "||" {
+			item = parseSpec(s, false)
+		}
+		return Spec{Item: &item}
+
+	case t.Lex == "||":
+		return Spec{Tuple: true}
+
+	case t.Lex == "|":
+		sp := Spec{Tuple: true}
+		for {
+			sp.Elems = append(sp.Elems, parseSpec(s, true))
+
+			n := s.Next()
+			if n.Lex == "|" {
+				return sp
+			}
+			if n.Lex != "," {
+				fatalf("expected ',' or '|' inside a tuple type, got '%s'", n.Lex)
+			}
+		}
+
+	case t.Kind == KIdentifier && kinds[t.Lex]:
+		return Spec{Kind: t.Lex}
+	}
+
+	fatalf("unknown fragment type '%s' (use identifier, literal, string, int, token, tt, block, type, expr, any, |a, b| or []T)", t.Lex)
+	return Spec{}
+}
+
+// Val é um valor casado: um trecho de tokens, uma tupla ou uma lista.
+type Val struct {
+	Toks  []Token
+	Items []Val
+	Tuple bool
+	List  bool
+}
+
+func joinVals(items []Val) string {
+	parts := make([]string, len(items))
+	for i, it := range items {
+		parts[i] = it.String()
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (v Val) String() string {
+	switch {
+	case v.Tuple:
+		return "|" + joinVals(v.Items) + "|"
+	case v.List:
+		return joinVals(v.Items)
+	}
+	return joinTokens(v.Toks)
+}
+
+func withStop(stops map[string]bool, extra ...string) map[string]bool {
+	out := make(map[string]bool, len(stops)+len(extra))
+	for k := range stops {
+		out[k] = true
+	}
+	for _, k := range extra {
+		out[k] = true
+	}
+	return out
+}
+
+func matchSpec(s *fileStream, sp Spec, stops map[string]bool) (Val, bool) {
+	switch {
+	case sp.Item != nil:
+		v := Val{List: true}
+		inner := withStop(stops, ",")
+
+		for {
+			t := s.Peek()
+			if t.Kind == KEOF || isClose(t.Lex) || t.Lex == ";" || (stops[t.Lex] && t.Lex != ",") {
+				break
+			}
+
+			item, ok := matchSpec(s, *sp.Item, inner)
+			if !ok {
+				return Val{}, false
+			}
+			v.Items = append(v.Items, item)
+
+			if s.Peek().Lex != "," {
+				break
+			}
+			s.Next()
+		}
+		return v, true
+
+	case sp.Tuple:
+		if t := s.Peek(); t.Lex == "||" && len(sp.Elems) == 0 {
+			s.Next()
+			return Val{Tuple: true}, true
+		}
+		if s.Peek().Lex != "|" {
+			return Val{}, false
+		}
+		s.Next()
+
+		v := Val{Tuple: true}
+		inner := withStop(stops, "|", ",")
+
+		for i, e := range sp.Elems {
+			if i > 0 {
+				if s.Peek().Lex != "," {
+					return Val{}, false
+				}
+				s.Next()
+			}
+
+			item, ok := matchSpec(s, e, inner)
+			if !ok {
+				return Val{}, false
+			}
+			v.Items = append(v.Items, item)
+		}
+
+		if s.Next().Lex != "|" {
+			return Val{}, false
+		}
+		return v, true
+	}
+
+	return matchAtom(s, sp.Kind, stops)
+}
+
+func matchAtom(s *fileStream, kind string, stops map[string]bool) (Val, bool) {
+	t := s.Peek()
+
+	switch kind {
+	case "identifier":
+		if t.Kind != KIdentifier {
+			return Val{}, false
+		}
+		return Val{Toks: []Token{s.Next()}}, true
+
+	case "string":
+		if t.Kind != KString {
+			return Val{}, false
+		}
+		return Val{Toks: []Token{s.Next()}}, true
+
+	case "int":
+		if t.Kind != KInteger {
+			return Val{}, false
+		}
+		return Val{Toks: []Token{s.Next()}}, true
+
+	case "literal":
+		var toks []Token
+		if t.Lex == "-" {
+			toks = append(toks, s.Next())
+			t = s.Peek()
+		}
+
+		switch t.Kind {
+		case KString, KInteger, KFloat, KBool, KNil:
+			return Val{Toks: append(toks, s.Next())}, true
+		}
+		return Val{}, false
+
+	case "token":
+		if t.Kind == KEOF || isClose(t.Lex) {
+			return Val{}, false
+		}
+		return Val{Toks: []Token{s.Next()}}, true
+
+	case "tt":
+		if t.Kind == KEOF || isClose(t.Lex) {
+			return Val{}, false
+		}
+		if isOpen(t.Lex) {
+			g, ok := s.group()
+			return Val{Toks: g}, ok
+		}
+		return Val{Toks: []Token{s.Next()}}, true
+
+	case "block":
+		if t.Lex != "{" {
+			return Val{}, false
+		}
+		g, ok := s.group()
+		return Val{Toks: g}, ok
+
+	case "type":
+		return matchType(s)
+
+	case "expr":
+		toks := s.run(stops)
+		return Val{Toks: toks}, len(toks) > 0
+
+	case "any":
+		return Val{Toks: s.run(stops)}, true
+	}
+
+	fatalf("unknown fragment type '%s'", kind)
+	return Val{}, false
+}
+
+// matchType reconhece um tipo: prefixos (* & ? [] [N]) e depois uma tupla
+// `|a, b|` ou um caminho a.b.c com `<...>` opcional. É uma aproximação: se a
+// sintaxe de tipos do Carla for mais rica, é só aqui que precisa mudar.
+func matchType(s *fileStream) (Val, bool) {
+	var toks []Token
+
+prefix:
+	for {
+		switch t := s.Peek(); {
+		case t.Lex == "*" || t.Lex == "&" || t.Lex == "?" || t.Lex == "[]":
+			toks = append(toks, s.Next())
+		case t.Lex == "[":
+			g, ok := s.group()
+			if !ok {
+				return Val{}, false
+			}
+			toks = append(toks, g...)
+		default:
+			break prefix
+		}
+	}
+
+	switch t := s.Peek(); {
+	case t.Lex == "||":
+		toks = append(toks, s.Next())
+
+	case t.Lex == "|":
+		toks = append(toks, s.Next())
+		for {
+			n := s.Peek()
+			if n.Kind == KEOF {
+				return Val{}, false
+			}
+
+			if isOpen(n.Lex) {
+				g, ok := s.group()
+				if !ok {
+					return Val{}, false
+				}
+				toks = append(toks, g...)
+				continue
+			}
+
+			toks = append(toks, s.Next())
+			if n.Lex == "|" {
+				break
+			}
+		}
+
+	case t.Kind == KIdentifier:
+		toks = append(toks, s.Next())
+
+		for s.Peek().Lex == "." {
+			toks = append(toks, s.Next())
+
+			id := s.Next()
+			if id.Kind != KIdentifier {
+				return Val{}, false
+			}
+			toks = append(toks, id)
+		}
+
+		if s.Peek().Lex == "<" {
+			for depth := 0; ; {
+				n := s.Next()
+				if n.Kind == KEOF {
+					return Val{}, false
+				}
+				toks = append(toks, n)
+
+				switch n.Lex {
+				case "<":
+					depth++
+				case ">":
+					depth--
+				case ">>":
+					depth -= 2
+				}
+				if depth <= 0 {
+					break
+				}
+			}
+		}
+
+	default:
+		return Val{}, false
+	}
+
+	return Val{Toks: toks}, true
+}
+
 // ---------------------------------------------------------------- escopo
 
-// resolveScoped resolve text com Defines/Enums/libs próprios e restaura os
+// resolveScoped resolve text com Defines/Macros/libs próprios e restaura os
 // anteriores no fim (o pop). O que for marcado com `our` vai para mod.
+// Dentro da lib, o nome dela vale o uuid (`extend lib.a { ... }` e `lib.x`).
 func resolveScoped(path, text string, mod *Exports) []byte {
-	savedDefines, savedEnums, savedLibs, savedOur, savedNS := Defines, Enums, nsLibs, ourExports, curNS
+	savedDefines, savedMacros, savedMatches := Defines, Macros, Matches
+	savedLibs, savedOur, savedNS := nsLibs, ourExports, curNS
 
 	Defines = map[string]string{}
-	Enums = map[string]map[string]EnumValue{}
+	Macros = map[string]*Macro{}
+	Matches = map[string][]*MatchRule{}
 	nsLibs = map[string]*Exports{}
 	ourExports, curNS = mod, nil
 
+	if mod.ID != "" {
+		if mod.Name != "" {
+			Defines[mod.Name] = mod.ID
+		}
+		nsLibs[mod.ID] = mod
+	}
+
 	defer func() {
-		Defines, Enums, nsLibs, ourExports, curNS = savedDefines, savedEnums, savedLibs, savedOur, savedNS
+		Defines, Macros, Matches = savedDefines, savedMacros, savedMatches
+		nsLibs, ourExports, curNS = savedLibs, savedOur, savedNS
 	}()
 
 	file := NewCarlaFile(path)
@@ -148,10 +804,10 @@ func DefineConst(name, target string, our bool) {
 
 // ourScope devolve onde um `our` feito agora deve ser exportado: a raiz da lib
 // ou, dentro de `extend lib.a.b { ... }`, o namespace a.b (o nome da própria
-// lib no começo do caminho é ignorado).
+// lib, ou o uuid dela, no começo do caminho é ignorado).
 func ourScope() *Exports {
 	e, path := ourExports, curNS
-	if len(path) > 0 && path[0] == e.Name {
+	if len(path) > 0 && (path[0] == e.Name || (e.ID != "" && path[0] == e.ID)) {
 		path = path[1:]
 	}
 
@@ -246,6 +902,10 @@ func GetFileContent(path string, bypass bool) string {
 		alreadyDidImport = append(alreadyDidImport, path)
 	}
 	return text
+}
+
+func libName(path string) string {
+	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 }
 
 // ---------------------------------------------------------------- leitura de blocos
@@ -358,7 +1018,46 @@ func isDirective(trimmed, name string) bool {
 	return ok && (rest == "" || strings.IndexByte(" \t{", rest[0]) >= 0)
 }
 
-func ExtractNamespaceBlocks(content string) (up, outside, inside string) {
+// matchingPop acha o @popfile que fecha o @pushfile da linha i.
+func matchingPop(lines []string, i int) int {
+	depth := 0
+	for j := i; j < len(lines); j++ {
+		switch trimmed := strings.TrimSpace(lines[j]); {
+		case isDirective(trimmed, "@pushfile"):
+			depth++
+		case isDirective(trimmed, "@popfile"):
+			if depth--; depth == 0 {
+				return j
+			}
+		}
+	}
+	return len(lines)
+}
+
+// wrapFile embrulha body no par @pushfile/@popfile (se body não for vazio).
+func wrapFile(w *strings.Builder, header, body string) {
+	if strings.TrimSpace(body) == "" {
+		return
+	}
+
+	w.WriteString(header + "\n" + body)
+	if !strings.HasSuffix(body, "\n") {
+		w.WriteByte('\n')
+	}
+	w.WriteString("@popfile\n")
+}
+
+// ExtractNamespaceBlocks separa o conteúdo de um arquivo importado em:
+//
+//	up      @outside { ... }        (vai antes do resto)
+//	outside @outside down { ... }   (vai depois do resto)
+//	inside  todo o resto
+//
+// Com wrapped (import com namespace, onde o resto vai dentro de um `extend`),
+// `using` e `extend` também são empurrados para fora. Sem wrapped (import sem
+// namespace) eles ficam no lugar. Regiões @pushfile/@popfile são tratadas
+// recursivamente e continuam balanceadas em cada uma das três partes.
+func ExtractNamespaceBlocks(content string, wrapped bool) (up, outside, inside string) {
 	var upB, outB, inB strings.Builder
 	lines := strings.Split(content, "\n")
 
@@ -373,9 +1072,17 @@ func ExtractNamespaceBlocks(content string) (up, outside, inside string) {
 		trimmed := strings.TrimSpace(lines[i])
 
 		switch {
-		case strings.HasPrefix(trimmed, "using "):
+		case isDirective(trimmed, "@pushfile"):
+			end := matchingPop(lines, i)
+			u, o, in := ExtractNamespaceBlocks(strings.Join(lines[i+1:end], "\n"), wrapped)
+
+			wrapFile(&upB, lines[i], u)
+			wrapFile(&outB, lines[i], o)
+			wrapFile(&inB, lines[i], in)
+			i = end
+		case wrapped && strings.HasPrefix(trimmed, "using "):
 			emit(&outB, readStatement)
-		case isDirective(trimmed, "extend"):
+		case wrapped && isDirective(trimmed, "extend"):
 			emit(&outB, readBlock)
 		case outsideDown.MatchString(trimmed):
 			emit(&outB, readOutside)
@@ -392,48 +1099,82 @@ func ExtractNamespaceBlocks(content string) (up, outside, inside string) {
 
 // ---------------------------------------------------------------- imports
 
-// ConstImportNamespace importa a lib. O arquivo é resolvido em escopo próprio:
-// o que não for `our` morre ali; o que for `our` fica em libCache e passa a ser
-// acessível como lib.nome neste escopo.
+func pushFile(path string) string { return "@pushfile \"" + path + "\"\n" }
+
+const popFile = "@popfile\n"
+
+// importUnit gera o código de uma lib importada com namespace: o arquivo é
+// resolvido em escopo próprio (o que não for `our` morre ali) e entra como
+//
+//	@pushfile "path"
+//	<@outside>
+//	using <uuid> = int;
+//	extend <uuid> { <resto> }
+//	<@outside down>
+//	@popfile
+func importUnit(path string, mod *Exports) string {
+	resolved := resolveScoped(path, GetFileContent(path, true), mod)
+	up, outside, inside := ExtractNamespaceBlocks(string(resolved), true)
+
+	return "\n" + pushFile(path) +
+		up +
+		"using " + mod.ID + " = int;\n\n" +
+		"extend " + mod.ID + " {\n" + inside + "}\n" +
+		outside +
+		popFile
+}
+
+// ConstImportNamespace trata `const ns := @import("lib").a.b;`.
+// A lib ganha um uuid (64 bits, hex) que vira o nome do tipo do `extend`, e o
+// único define gerado é ns -> uuid(.a.b). O que for `our` fica em libCache e
+// passa a ser acessível como ns.nome.
 func ConstImportNamespace(file *CarlaFile, namespace, str string, fields []string, _const, semi Token, our bool) {
 	filePath := ValidatePath(trimQuotes(str))
-	lib := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+	lib := libName(filePath)
 
 	if namespace == lib {
 		fatalf("const '%s' can't have the same name as the imported lib '%s'", namespace, lib)
 	}
 
-	target := lib
+	code := ""
+	mod := libCache[filePath]
+
+	if mod == nil {
+		if slices.Contains(alreadyDidImport, filePath) {
+			fatalf("'%s' was already imported without a namespace, it can't also be imported as '%s'", lib, namespace)
+		}
+
+		mod = newExports(lib)
+		mod.ID = newNamespaceID()
+		libCache[filePath] = mod // antes de resolver, para imports circulares não entrarem em loop
+
+		code = importUnit(filePath, mod)
+	}
+
+	nsLibs[mod.ID] = mod
+
+	target := mod.ID
 	if len(fields) > 0 {
 		target += "." + strings.Join(fields, ".")
 	}
 	DefineConst(namespace, target, our)
 
-	code := ""
-	if libCache[filePath] == nil && !slices.Contains(alreadyDidImport, filePath) {
-		mod := newExports(lib)
-		libCache[filePath] = mod // antes de resolver, para imports circulares não entrarem em loop
-
-		resolved := resolveScoped(filePath, GetFileContent(filePath, true), mod)
-		up, outside, inside := ExtractNamespaceBlocks(string(resolved))
-		code = up +
-			"using " + lib + " = int;\n\n" +
-			"extend " + lib + " {\n" +
-			inside +
-			"}\n" +
-			outside + "\n"
-	}
-
-	if mod := libCache[filePath]; mod != nil {
-		nsLibs[lib] = mod
-	}
-
 	replace(file, _const, span(semi, 1), code)
 }
 
+// DettachImport trata `..@import("lib");`: o arquivo entra inline, no escopo
+// de quem importa. @outside/@outside down continuam valendo (a parte "up" vem
+// antes, a "down" depois), mas `using`/`extend` ficam onde estavam.
 func DettachImport(file *CarlaFile, str string, dettach, semi Token) {
-	content := GetFileContent(ValidatePath(trimQuotes(str)), false)
-	replace(file, dettach, span(semi, 1), content)
+	path := ValidatePath(trimQuotes(str))
+
+	code := ""
+	if content := GetFileContent(path, false); content != "" {
+		up, outside, inside := ExtractNamespaceBlocks(content, false)
+		code = "\n" + pushFile(path) + up + inside + outside + popFile
+	}
+
+	replace(file, dettach, span(semi, 1), code)
 }
 
 // ---------------------------------------------------------------- const
@@ -478,7 +1219,7 @@ func ConstValue(file *CarlaFile, name, value, _const Token, our bool) {
 	}
 	DefineConst(name.Lex, head+members.String(), our)
 
-	replace(file, _const, span(next, 1), "")
+	replaceKeep(file, _const, span(next, 1), "")
 }
 
 // PConst trata `const ...`. Em `our const`, data é o token `our`, para que ele
@@ -497,18 +1238,787 @@ func PConst(file *CarlaFile, data Token, our bool) {
 	}
 }
 
+// ---------------------------------------------------------------- @define
+
+// Param é um parâmetro de @define. O último pode ser variadico (Spec.Item != nil).
+type Param struct {
+	Name string
+	Spec Spec
+}
+
+// Macro é um @define. Func diz se foi declarado com parênteses colados no nome.
+type Macro struct {
+	Name   string
+	Func   bool
+	Params []Param
+	Body   []Token
+}
+
+// PDefine trata:
+//
+//	@define NOME;                        (vazio)
+//	@define NOME valor;                  (até o ';' fora de agrupamentos)
+//	@define NOME { qualquer coisa }      (tudo dentro das chaves é a expansão)
+//	@define F(a, b: expr, c: |literal, expr|, r: []expr) { ... a ... b ... }
+//
+// No corpo, o nome do parâmetro é trocado pelo argumento. Também existem
+// `p::0` (item de tupla/lista), `p::len`, `a ## b` (cola) e `#p` (vira string).
+// Para a expansão ter chaves, escreva-as dentro: @define X { { ... } }.
+func PDefine(file *CarlaFile, start Token, our bool) {
+	name := AssertExpect(file, errDefineName, KIdentifier)
+	m := &Macro{Name: name.Lex}
+
+	next := file.Next()
+	if next.Lex == "(" && glued(name, next) {
+		m.Func = true
+		m.Params = parseParams(file, name.Lex)
+		next = file.Next()
+	}
+
+	var body []Token
+	var end Token
+
+	switch {
+	case next.Lex == "{":
+		body, end = readGroup(file, next)
+	case next.Lex == ";":
+		end = next
+	default:
+		file.Back(next)
+		body, end = readUntilSemi(file)
+	}
+
+	m.Body = normalize(body)
+	Macros[m.Name] = m
+	if our {
+		ourScope().Macros[m.Name] = m
+	}
+
+	replaceKeep(file, start, span(end, 1), "")
+}
+
+func parseParams(file *CarlaFile, macro string) []Param {
+	st := newFileStream(file)
+	var params []Param
+
+	if st.Peek().Lex == ")" {
+		st.Next()
+		st.Commit()
+		return nil
+	}
+
+	for {
+		t := st.Next()
+		if t.Kind != KIdentifier {
+			fatalf("@define %s: expected a parameter name, got '%s'", macro, t.Lex)
+		}
+		if slices.ContainsFunc(params, func(p Param) bool { return p.Name == t.Lex }) {
+			fatalf("@define %s: duplicated parameter '%s'", macro, t.Lex)
+		}
+		if n := len(params); n > 0 && params[n-1].Spec.Item != nil {
+			fatalf("@define %s: the variadic parameter '%s' must be the last one", macro, params[n-1].Name)
+		}
+
+		p := Param{Name: t.Lex, Spec: Spec{Kind: "any"}}
+		if st.Peek().Lex == ":" {
+			st.Next()
+			p.Spec = parseSpec(st, false)
+		}
+		params = append(params, p)
+
+		sep := st.Next()
+		if sep.Lex == ")" {
+			break
+		}
+		if sep.Lex != "," {
+			fatalf("@define %s: expected ',' or ')' after parameter '%s', got '%s'", macro, p.Name, sep.Lex)
+		}
+	}
+
+	st.Commit()
+	return params
+}
+
+// expandMacro tenta expandir m. start é onde a troca começa (o próprio nome, ou
+// o namespace em `ns.NOME`). Devolve false (sem mexer em nada) se m é de função
+// e o nome não vem seguido de '(' — igual ao C.
+func expandMacro(file *CarlaFile, m *Macro, start, name Token) bool {
+	if !m.Func {
+		bump("@define " + m.Name)
+		replaceKeep(file, start, span(name, len(name.Lex)), substitute(m.Body, nil, true))
+		return true
+	}
+
+	st := newFileStream(file)
+	if st.Peek().Lex != "(" {
+		st.Abort()
+		return false
+	}
+	st.Next()
+
+	args := map[string]Val{}
+	stops := map[string]bool{",": true, ")": true}
+
+	for i, p := range m.Params {
+		v, ok := matchSpec(st, p.Spec, stops)
+		if !ok {
+			fatalf("@define %s: argument %d ('%s') doesn't match its type", m.Name, i+1, p.Name)
+		}
+		args[p.Name] = v
+
+		if p.Spec.Item != nil {
+			break
+		}
+
+		switch next := st.Peek(); {
+		case next.Lex == ",":
+			st.Next()
+		case next.Lex == ")" && i+1 < len(m.Params) && m.Params[i+1].Spec.Item != nil:
+			// o variadico pode ficar vazio
+		case i+1 < len(m.Params):
+			fatalf("@define %s: expected %d arguments", m.Name, len(m.Params))
+		}
+	}
+
+	for _, p := range m.Params {
+		if _, ok := args[p.Name]; !ok { // variadico vazio depois do último ','
+			args[p.Name] = Val{List: true}
+		}
+	}
+
+	closing := st.Next()
+	if closing.Lex != ")" {
+		fatalf("@define %s: too many arguments (expected %d)", m.Name, len(m.Params))
+	}
+	st.Commit()
+
+	bump("@define " + m.Name)
+	replaceKeep(file, start, span(closing, 1), substitute(m.Body, args, true))
+	return true
+}
+
+// member resolve `v::N` e `v::len` logo depois de um nome (toks[j:]).
+func member(v Val, toks []Token, j int) (string, int) {
+	if j+1 < len(toks) && toks[j].Lex == "::" {
+		m := toks[j+1].Lex
+
+		if m == "len" {
+			return strconv.Itoa(len(v.Items)), 2
+		}
+		if n, err := strconv.Atoi(m); err == nil {
+			if n < 0 || n >= len(v.Items) {
+				fatalf("index %d is out of range (%d items)", n, len(v.Items))
+			}
+			return v.Items[n].String(), 2
+		}
+	}
+	return v.String(), 0
+}
+
+// substitute monta o corpo trocando os nomes de env pelos valores.
+// bare: nomes soltos (corpo de @define); senão, só `$nome` (corpo de @for).
+func substitute(body []Token, env map[string]Val, bare bool) string {
+	var e emitter
+
+	for i := 0; i < len(body); i++ {
+		t := body[i]
+
+		switch {
+		case t.Lex == "##":
+			e.paste = true
+			continue
+
+		case bare && t.Lex == "#" && i+1 < len(body):
+			if v, ok := env[body[i+1].Lex]; ok {
+				e.putSpan(`"`+strings.ReplaceAll(v.String(), `"`, `\"`)+`"`, t, body[i+1])
+				i++
+				continue
+			}
+		}
+
+		name := ""
+		afterDot := i > 0 && body[i-1].Lex == "."
+
+		switch {
+		case bare && t.Kind == KIdentifier && !afterDot:
+			name = t.Lex
+		case !bare && isDollarName(t):
+			name = t.Lex[1:]
+		}
+
+		if v, ok := env[name]; ok && name != "" {
+			text, n := member(v, body, i+1)
+			e.putSpan(text, t, body[i+n])
+			i += n
+			continue
+		}
+
+		e.put(t.Lex, t)
+	}
+
+	return e.b.String()
+}
+
+// ---------------------------------------------------------------- @for
+
+// PFor trata um for em tempo de compilação:
+//
+//	@for i in 0..4 { x$i = $i; }              (0..=3 também; range(a, b, passo))
+//	@for n in (a, b, c) sep ", " { $n: int }
+//	@for |k, v| in (|a, 1|, |b, 2|) { $k = $v; }
+//
+// O corpo usa `$nome`. `$_index` é o índice da volta. Sem `sep`, as voltas
+// ficam separadas por espaço (em uma linha só, para não deslocar as linhas). O resultado é reescaneado, então vale gerar @define,
+// @for e usos de macros.
+func PFor(file *CarlaFile, start Token) {
+	vars := forVars(file)
+
+	if in := file.Next(); in.Lex != "in" {
+		fatalf("@for: expected 'in', got '%s'", in.Lex)
+	}
+	items := forItems(file)
+
+	sep := " "
+	next := file.Next()
+	if next.Lex == "sep" {
+		sep = strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\"`, `"`, `\\`, `\`).
+			Replace(trimQuotes(AssertExpect(file, errForSep, KString).Lex))
+		next = file.Next()
+	}
+	if next.Lex != "{" {
+		fatalf("@for needs a body in { }")
+	}
+
+	body, end := readGroup(file, next)
+	body = normalize(body)
+
+	pieces := make([]string, 0, len(items))
+	for idx, item := range items {
+		env := map[string]Val{
+			"_index": {Toks: []Token{{Lex: strconv.Itoa(idx), Kind: KInteger}}},
+		}
+
+		if len(vars) == 1 {
+			env[vars[0]] = item
+		} else {
+			if !item.Tuple || len(item.Items) != len(vars) {
+				fatalf("@for: item %d should be a tuple with %d values", idx, len(vars))
+			}
+			for k, name := range vars {
+				env[name] = item.Items[k]
+			}
+		}
+
+		pieces = append(pieces, substitute(body, env, false))
+	}
+
+	bump("@for")
+	replaceKeep(file, start, span(end, 1), strings.Join(pieces, sep))
+}
+
+func forVars(file *CarlaFile) []string {
+	t := file.Next()
+	if t.Lex != "|" {
+		if t.Kind != KIdentifier {
+			fatalf("@for: expected a name or |a, b|, got '%s'", t.Lex)
+		}
+		return []string{t.Lex}
+	}
+
+	var vars []string
+	for {
+		vars = append(vars, AssertExpect(file, nil, KIdentifier).Lex)
+
+		n := file.Next()
+		if n.Lex == "|" {
+			return vars
+		}
+		if n.Lex != "," {
+			fatalf("@for: expected ',' or '|', got '%s'", n.Lex)
+		}
+	}
+}
+
+func toVal(part []Token) Val {
+	if len(part) == 1 && part[0].Lex == "||" {
+		return Val{Tuple: true}
+	}
+
+	if n := len(part); n >= 2 && part[0].Lex == "|" && part[n-1].Lex == "|" {
+		v := Val{Tuple: true}
+		for _, p := range splitTop(part[1 : n-1]) {
+			v.Items = append(v.Items, Val{Toks: p})
+		}
+		return v
+	}
+	return Val{Toks: part}
+}
+
+func intVal(n int64) Val {
+	return Val{Toks: []Token{{Lex: strconv.FormatInt(n, 10), Kind: KInteger}}}
+}
+
+func parseInt(s string) int64 {
+	n, err := strconv.ParseInt(s, 0, 64)
+	if err != nil {
+		fatalf("@for: '%s' isn't an integer", s)
+	}
+	return n
+}
+
+func intRange(from, to, step int64) []Val {
+	if step == 0 {
+		fatalf("@for: the step can't be 0")
+	}
+
+	var out []Val
+	for i := from; step > 0 && i < to || step < 0 && i > to; i += step {
+		if len(out) >= maxLoopSize {
+			fatalf("@for: more than %d iterations", maxLoopSize)
+		}
+		out = append(out, intVal(i))
+	}
+	return out
+}
+
+func forItems(file *CarlaFile) []Val {
+	t := file.Next()
+
+	switch {
+	case t.Lex == "range":
+		args, _ := readGroup(file, expectLex(file, "(", errors.New("@for: range needs parentheses")))
+		parts := splitTop(args)
+
+		n := make([]int64, len(parts))
+		for i, p := range parts {
+			n[i] = parseInt(joinTokens(p))
+		}
+
+		switch len(n) {
+		case 1:
+			return intRange(0, n[0], 1)
+		case 2:
+			return intRange(n[0], n[1], 1)
+		case 3:
+			return intRange(n[0], n[1], n[2])
+		}
+		fatalf("@for: range takes 1 to 3 arguments")
+
+	case t.Lex == "(":
+		group, _ := readGroup(file, t)
+
+		var items []Val
+		for _, p := range splitTop(normalize(group)) {
+			items = append(items, toVal(p))
+		}
+		return items
+
+	case t.Kind == KInteger:
+		// o `..` pode vir como um token só ou como pontos separados
+		op := ""
+		for {
+			n := file.Next()
+			if n.Kind == KEOF || !strings.HasPrefix("..=", op+n.Lex) {
+				file.Back(n)
+				break
+			}
+			op += n.Lex
+		}
+		if op != ".." && op != "..=" {
+			fatalf("@for: expected '..' or '..=' after '%s'", t.Lex)
+		}
+
+		to := parseInt(AssertExpect(file, nil, KInteger).Lex)
+		if op == "..=" {
+			to++
+		}
+		return intRange(parseInt(t.Lex), to, 1)
+	}
+
+	fatalf("@for: expected range(...), a list in parentheses or a..b after 'in', got '%s'", t.Lex)
+	return nil
+}
+
+// ---------------------------------------------------------------- @match
+
+const (
+	pLit = iota
+	pBind
+	pGroup
+)
+
+type pnode struct {
+	kind  int
+	lit   string
+	name  string
+	spec  Spec
+	sub   []pnode
+	rep   string // nome da repetição (nome..$( ... ))
+	sep   string
+	quant byte // 0, '?', '*' ou '+'
+}
+
+// MatchRule é um `@match { padrão } { modelo }`.
+type MatchRule struct {
+	Anchor string
+	Nodes  []pnode // o padrão, sem o token âncora
+	Names  map[string]bool
+	Tmpl   []Token
+}
+
+type RepVal struct {
+	Items []map[string]Val
+	Sep   string
+}
+
+type Env struct {
+	Binds map[string]Val
+	Reps  map[string]*RepVal
+	cur   map[string]map[string]Val
+}
+
+// PMatch trata
+//
+//	@match {
+//	  fn n:$identifier(a..$(b:$identifier : c:$type),*) $(-> r:$type)? B:$block
+//	} {
+//	  $r $n = fn(..$($a::c $a::b)) $B
+//	}
+//
+// Padrão: o primeiro token é a âncora (literal). `nome:$tipo` captura um
+// fragmento (identifier, literal, string, int, token, tt, block, type, expr, any).
+// `rep..$( ... )` captura uma repetição, com separador e quantidade
+// opcionais depois, como no Rust: `),*`  `)+`  `);*`  `)?`. `$( ... )?` é um
+// trecho opcional (os nomes de dentro ficam vazios se ele não aparecer).
+// Modelo: `$nome` põe a captura; `..$( ... )` repete para cada item da
+// repetição referenciada por `$rep::campo`, usando o separador do padrão.
+// Sempre que o padrão casa em qualquer lugar do código, ele é trocado pelo modelo.
+func PMatch(file *CarlaFile, start Token) {
+	pat, _ := readGroup(file, expectLex(file, "{", errMatch))
+	tmpl, end := readGroup(file, expectLex(file, "{", errMatch))
+
+	if n := file.Next(); n.Lex == ";" {
+		end = n
+	} else {
+		file.Back(n)
+	}
+
+	rule := &MatchRule{Names: map[string]bool{}, Tmpl: normalize(tmpl)}
+	nodes := compilePattern(normalize(pat), rule.Names)
+
+	if len(nodes) == 0 || nodes[0].kind != pLit {
+		fatalf("@match: the pattern must start with a literal token (the anchor)")
+	}
+	rule.Anchor, rule.Nodes = nodes[0].lit, nodes[1:]
+
+	Matches[rule.Anchor] = append(Matches[rule.Anchor], rule)
+	replaceKeep(file, start, span(end, 1), "")
+}
+
+func isQuant(s string) bool { return s == "*" || s == "+" || s == "?" }
+
+// compileGroup compila o `(` ... `)` que começa em toks[open] e o que vem logo depois (sep/quant).
+func compileGroup(toks []Token, open int, names map[string]bool) (pnode, int) {
+	end := -1
+	for j, depth := open, 0; j < len(toks) && end < 0; j++ {
+		switch toks[j].Lex {
+		case "(":
+			depth++
+		case ")":
+			if depth--; depth == 0 {
+				end = j
+			}
+		}
+	}
+	if end < 0 {
+		fatalf("@match: unbalanced '$('")
+	}
+
+	node := pnode{kind: pGroup, sub: compilePattern(toks[open+1:end], names)}
+
+	j := end + 1
+	switch {
+	case j < len(toks) && isQuant(toks[j].Lex):
+		node.quant = toks[j].Lex[0]
+		j++
+	case j+1 < len(toks) && isQuant(toks[j+1].Lex) && !isClose(toks[j].Lex):
+		node.sep, node.quant = toks[j].Lex, toks[j+1].Lex[0]
+		j += 2
+	}
+	return node, j
+}
+
+func compilePattern(toks []Token, names map[string]bool) []pnode {
+	var nodes []pnode
+
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+
+		switch {
+		case t.Kind == KIdentifier && i+3 < len(toks) &&
+			toks[i+1].Lex == ".." && toks[i+2].Lex == "$" && toks[i+3].Lex == "(":
+			node, next := compileGroup(toks, i+3, map[string]bool{})
+			node.rep = t.Lex
+			if node.quant == 0 {
+				node.quant = '*'
+			}
+			nodes = append(nodes, node)
+			i = next - 1
+
+		case t.Lex == "$" && i+1 < len(toks) && toks[i+1].Lex == "(":
+			node, next := compileGroup(toks, i+1, names)
+			if node.quant == 0 {
+				fatalf("@match: a $( ... ) group needs ?, * or + after it")
+			}
+			nodes = append(nodes, node)
+			i = next - 1
+
+		case t.Kind == KIdentifier && i+2 < len(toks) && toks[i+1].Lex == ":" && isDollarName(toks[i+2]):
+			kind := toks[i+2].Lex[1:]
+			if !kinds[kind] {
+				fatalf("@match: unknown fragment type '$%s'", kind)
+			}
+			names[t.Lex] = true
+			nodes = append(nodes, pnode{kind: pBind, name: t.Lex, spec: Spec{Kind: kind}})
+			i += 2
+
+		default:
+			nodes = append(nodes, pnode{kind: pLit, lit: t.Lex})
+		}
+	}
+	return nodes
+}
+
+// matchLit aceita o literal mesmo que o lexer o tenha quebrado em vários tokens.
+func matchLit(s *fileStream, lit string) bool {
+	acc := ""
+	for len(acc) < len(lit) {
+		t := s.Next()
+		if t.Kind == KEOF {
+			return false
+		}
+
+		if acc += t.Lex; !strings.HasPrefix(lit, acc) {
+			return false
+		}
+	}
+	return true
+}
+
+func followOf(nodes []pnode, i int, outer string) string {
+	if i+1 < len(nodes) {
+		if nodes[i+1].kind == pLit {
+			return nodes[i+1].lit
+		}
+		return ""
+	}
+	return outer
+}
+
+func matchNodes(s *fileStream, nodes []pnode, binds map[string]Val, reps map[string]*RepVal, outer string) bool {
+	for i, n := range nodes {
+		follow := followOf(nodes, i, outer)
+
+		switch n.kind {
+		case pLit:
+			if !matchLit(s, n.lit) {
+				return false
+			}
+
+		case pBind:
+			var stops map[string]bool
+			if follow != "" {
+				stops = map[string]bool{follow: true}
+			}
+
+			v, ok := matchSpec(s, n.spec, stops)
+			if !ok {
+				return false
+			}
+			binds[n.name] = v
+
+		case pGroup:
+			if !matchGroup(s, n, binds, reps, follow) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func matchGroup(s *fileStream, n pnode, binds map[string]Val, reps map[string]*RepVal, follow string) bool {
+	inner := follow
+	if n.sep != "" {
+		inner = n.sep
+	}
+
+	var items []map[string]Val
+	committed := s.Mark()
+
+	for {
+		start := s.Mark()
+		item := map[string]Val{}
+
+		if !matchNodes(s, n.sub, item, map[string]*RepVal{}, inner) || s.Mark() == start {
+			s.Reset(committed)
+			break
+		}
+
+		items = append(items, item)
+		committed = s.Mark()
+
+		if n.quant == '?' {
+			break
+		}
+		if n.sep != "" {
+			if s.Peek().Lex != n.sep {
+				break
+			}
+			s.Next()
+		}
+	}
+
+	if n.quant == '+' && len(items) == 0 {
+		return false
+	}
+
+	switch {
+	case n.rep != "":
+		reps[n.rep] = &RepVal{Items: items, Sep: n.sep}
+	case n.quant == '?' && len(items) == 1:
+		for k, v := range items[0] {
+			binds[k] = v
+		}
+	}
+	return true
+}
+
+// tryMatches testa as regras ancoradas em data. Se alguma casa, agenda a troca.
+func tryMatches(file *CarlaFile, data Token) bool {
+	for _, rule := range Matches[data.Lex] {
+		st := newFileStream(file)
+		env := &Env{
+			Binds: map[string]Val{},
+			Reps:  map[string]*RepVal{},
+			cur:   map[string]map[string]Val{},
+		}
+
+		if !matchNodes(st, rule.Nodes, env.Binds, env.Reps, "") {
+			st.Abort()
+			continue
+		}
+
+		end := span(data, len(data.Lex))
+		if last, ok := st.Last(); ok {
+			end = span(last, len(last.Lex))
+		}
+		st.Commit()
+
+		bump("@match " + rule.Anchor)
+
+		var e emitter
+		renderTemplate(&e, rule, rule.Tmpl, env)
+		replaceKeep(file, data, end, e.b.String())
+		return true
+	}
+	return false
+}
+
+func closeIndex(toks []Token, open int) int {
+	for j, depth := open, 0; j < len(toks); j++ {
+		switch toks[j].Lex {
+		case "(":
+			depth++
+		case ")":
+			if depth--; depth == 0 {
+				return j
+			}
+		}
+	}
+	fatalf("@match: unbalanced '(' in the template")
+	return len(toks)
+}
+
+func repName(toks []Token) string {
+	for i := 0; i+1 < len(toks); i++ {
+		if isDollarName(toks[i]) && toks[i+1].Lex == "::" {
+			return toks[i].Lex[1:]
+		}
+	}
+	fatalf("@match: ..$( ... ) in the template needs a $rep::field inside")
+	return ""
+}
+
+func renderTemplate(e *emitter, rule *MatchRule, toks []Token, env *Env) {
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+
+		switch {
+		case t.Lex == ".." && i+2 < len(toks) && toks[i+1].Lex == "$" && toks[i+2].Lex == "(":
+			end := closeIndex(toks, i+2)
+			inner := toks[i+3 : end]
+
+			name := repName(inner)
+			rep := env.Reps[name]
+			if rep == nil {
+				fatalf("@match: '%s' isn't a repetition of the pattern", name)
+			}
+
+			for k, item := range rep.Items {
+				if k > 0 {
+					e.tight(rep.Sep)
+				}
+				env.cur[name] = item
+				renderTemplate(e, rule, inner, env)
+			}
+			delete(env.cur, name)
+			i = end
+
+		case isDollarName(t):
+			name := t.Lex[1:]
+
+			if i+2 < len(toks) && toks[i+1].Lex == "::" {
+				item, ok := env.cur[name]
+				if !ok {
+					fatalf("@match: $%s::%s used outside of ..$( ... )", name, toks[i+2].Lex)
+				}
+
+				v, ok := item[toks[i+2].Lex]
+				if !ok {
+					fatalf("@match: repetition '%s' has no field '%s'", name, toks[i+2].Lex)
+				}
+
+				e.putSpan(v.String(), t, toks[i+2])
+				i += 2
+				continue
+			}
+
+			v, ok := env.Binds[name]
+			if !ok && !rule.Names[name] {
+				fatalf("@match: the template uses $%s, which the pattern doesn't capture", name)
+			}
+			e.put(v.String(), t) // opcional que não apareceu fica vazio
+
+		default:
+			e.put(t.Lex, t)
+		}
+	}
+}
+
 // ---------------------------------------------------------------- demais builtins
 
-// POur trata `our using ...` e `our const ...`. Devolve false se o `our` não
-// vem antes de using/const (nesse caso ele é só um identificador comum).
+// POur trata `our const ...` e `our @define ...`. Devolve false se o `our` não
+// vem antes disso (nesse caso ele passa intacto, como um identificador comum).
 func POur(file *CarlaFile, our Token) bool {
-	switch peek(file).Kind {
-	case KUsing:
-		file.Next()
-		PUsing(file, our, true)
-	case KConst:
+	next := peek(file)
+
+	switch {
+	case next.Kind == KConst:
 		file.Next()
 		PConst(file, our, true)
+	case next.Lex == "@define":
+		file.Next()
+		PDefine(file, our, true)
 	default:
 		return false
 	}
@@ -535,135 +2045,27 @@ func PNullptr(file *CarlaFile, data Token) {
 	replace(file, data, peek(file), "\"\" as generic_ptr")
 }
 
+// PUncert trata `@uncert(<expressão>)` -> `| <expressão>, error |`.
+// A expressão inteira entra (a.b.c, chamadas, outras tuplas...) e, como o
+// resultado é reescaneado, macros dentro dela também são expandidas.
 func PUncert(file *CarlaFile, data Token) {
-	AssertExpect(file, errUncert, KLeftParen)
-	ty := AssertExpect(file, errUncert, KIdentifier)
-	paren := AssertExpect(file, errUncert, KRightParen)
+	open := AssertExpect(file, errUncert, KLeftParen)
+	toks, closing := readGroup(file, open)
 
-	replace(file, data, span(paren, 1), fmt.Sprintf("|%s, error|", ty.Lex))
+	if len(toks) == 0 {
+		fatalf("@uncert needs an expression between the parentheses")
+	}
+
+	replaceKeep(file, data, span(closing, 1), "| "+joinTokens(toks)+", error |")
 }
 
-// ---------------------------------------------------------------- enums
+// PNamespaceMember resolve, para libs importadas, `ns.const`, `ns.a.b.const` e
+// `ns.MACRO(...)` (só o que a lib marcou com `our`). Aqui data é o uuid: o
+// define do namespace já trocou `ns` por ele.
+func PNamespaceMember(file *CarlaFile, data Token) {
+	ns := nsLibs[data.Lex]
 
-// enumExpr lê `( ... )` de um expr(...) (o "expr" já foi consumido) e junta os tokens com espaços.
-func enumExpr(file *CarlaFile) string {
-	AssertExpect(file, errEnumParen, KLeftParen)
-
-	var parts []string
-	for depth := 1; depth > 0; {
-		part := file.Next()
-
-		switch part.Kind {
-		case KEOF:
-			fatalf("Unexpected EOF inside enum expression.")
-		case KLeftParen:
-			depth++
-		case KRightParen:
-			depth--
-		}
-
-		if depth > 0 {
-			parts = append(parts, part.Lex)
-		}
-	}
-	return strings.Join(parts, " ")
-}
-
-func enumInt(token Token) int64 {
-	if token.Kind != KInteger {
-		fatalf("Expected an integer or expr() as enum value.")
-	}
-
-	parsed, err := strconv.ParseInt(token.Lex, 0, 64)
-	if err != nil {
-		fatalf("Invalid enum value: %s", token.Lex)
-	}
-	return parsed
-}
-
-// PUsingEnum trata `using nome = enum(...)`. Em `our using`, data é o token `our`.
-func PUsingEnum(file *CarlaFile, data, id Token, our bool) {
-	AssertExpect(file, errEnumParen, KLeftParen)
-
-	values := map[string]EnumValue{}
-	var current int64
-
-	for {
-		token := AssertExpect(file, errEnumIdent, KIdentifier, KRightParen)
-		if token.Kind == KRightParen {
-			break
-		}
-
-		value := EnumValue{Value: current}
-		next := file.Next()
-
-		if next.Kind == KSign && next.Lex == "=" {
-			if next = file.Next(); next.Lex == "expr" {
-				value.Expression, value.IsExpr = enumExpr(file), true
-			} else {
-				value.Value = enumInt(next)
-			}
-			next = file.Next()
-		}
-
-		if _, exists := values[token.Lex]; exists {
-			fatalf("Duplicate enum identifier: %s", token.Lex)
-		}
-		values[token.Lex] = value
-		current = value.Value + 1
-
-		if next.Kind == KRightParen {
-			break
-		}
-		if next.Kind != KComma {
-			fatalf("Expected ',' or ')' inside enum.")
-		}
-	}
-
-	if _, exists := Enums[id.Lex]; exists {
-		return
-	}
-	Enums[id.Lex] = values
-	if our {
-		ourScope().Enums[id.Lex] = values
-	}
-
-	semi := AssertExpect(file, errSemi, KSemi)
-	replace(file, data, span(semi, 1), "")
-}
-
-// enumMember lê `.membro` e troca [start, membro] pelo valor do enum.
-func enumMember(file *CarlaFile, start Token, values map[string]EnumValue) {
-	dot := file.Next()
-	if dot.Lex != "." {
-		file.Back(dot)
-		return
-	}
-
-	member := AssertExpect(file, nil, KIdentifier)
-	value, ok := values[member.Lex]
-	if !ok {
-		return
-	}
-
-	code := strconv.FormatInt(value.Value, 10)
-	if value.IsExpr {
-		code = value.Expression
-	}
-
-	replace(file, start, span(member, len(member.Lex)), code)
-}
-
-// PEnumValue resolve `enum.membro` (enum do escopo atual) e, para libs
-// importadas, `lib.const` e `lib.enum.membro` (só o que a lib marcou com `our`).
-func PEnumValue(file *CarlaFile, data Token) {
-	if values, ok := Enums[data.Lex]; ok {
-		enumMember(file, data, values)
-		return
-	}
-
-	ns, ok := nsLibs[data.Lex]
-	for ok {
+	for ns != nil {
 		dot := file.Next()
 		if dot.Lex != "." {
 			file.Back(dot)
@@ -675,30 +2077,48 @@ func PEnumValue(file *CarlaFile, data Token) {
 			replace(file, data, span(name, len(name.Lex)), target)
 			return
 		}
-		if values, found := ns.Enums[name.Lex]; found {
-			enumMember(file, data, values)
+		if m, found := ns.Macros[name.Lex]; found {
+			expandMacro(file, m, data, name)
 			return
 		}
 
-		ns, ok = ns.Sub[name.Lex] // desce: lib.routines.CRoutineDefault...
-	}
-}
-
-// PUsing trata `using nome = enum(...)`; qualquer outro using passa intacto.
-func PUsing(file *CarlaFile, data Token, our bool) {
-	id := file.Next()
-	if id.Kind != KIdentifier {
-		return
-	}
-	if file.Next().Kind != KSign {
-		return
-	}
-	if file.Next().Lex == "enum" {
-		PUsingEnum(file, data, id, our)
+		ns = ns.Sub[name.Lex] // desce: lib.routines.CRoutineDefault...
 	}
 }
 
 // ---------------------------------------------------------------- driver
+
+func dispatchIdentifier(file *CarlaFile, data, prev Token) {
+	switch data.Lex {
+	case "our":
+		if POur(file, data) {
+			return
+		}
+	case "@define":
+		PDefine(file, data, false)
+		return
+	case "@match":
+		PMatch(file, data)
+		return
+	case "@for":
+		PFor(file, data)
+		return
+	}
+
+	if !slices.Contains(noDefineAfter, prev.Lex) {
+		if target, ok := Defines[data.Lex]; ok {
+			replace(file, data, span(data, len(data.Lex)), target)
+			return
+		}
+		if m, ok := Macros[data.Lex]; ok && expandMacro(file, m, data, data) {
+			return
+		}
+	}
+
+	if prev.Lex != "." {
+		PNamespaceMember(file, data)
+	}
+}
 
 func Runner(file *CarlaFile) {
 	var (
@@ -715,28 +2135,20 @@ func Runner(file *CarlaFile) {
 		curNS = ns.current()
 		ns.feed(data)
 
-		switch data.Kind {
-		case KUsing:
-			PUsing(file, data, false)
-		case KConst:
-			PConst(file, data, false)
-		case KStart:
-			PStart(file, data)
-		case KUncert:
-			PUncert(file, data)
-		case KNullptr:
-			PNullptr(file, data)
-		case KDettach:
-			PDettach(file, data)
-		case KIdentifier:
-			target, isDefine := Defines[data.Lex]
-
-			switch {
-			case data.Lex == "our" && POur(file, data):
-			case isDefine && !slices.Contains(noDefineAfter, prev.Lex):
-				replace(file, data, span(data, len(data.Lex)), target)
-			case prev.Lex != ".":
-				PEnumValue(file, data)
+		if prev.Lex == "." || len(Matches[data.Lex]) == 0 || !tryMatches(file, data) {
+			switch data.Kind {
+			case KConst:
+				PConst(file, data, false)
+			case KStart:
+				PStart(file, data)
+			case KUncert:
+				PUncert(file, data)
+			case KNullptr:
+				PNullptr(file, data)
+			case KDettach:
+				PDettach(file, data)
+			case KIdentifier:
+				dispatchIdentifier(file, data, prev)
 			}
 		}
 
@@ -771,11 +2183,14 @@ func ResolveText(path, text string) []byte {
 func Parser(info *Info) []byte {
 	Ginfo = info
 	Defines = map[string]string{}
-	Enums = map[string]map[string]EnumValue{}
+	Macros = map[string]*Macro{}
+	Matches = map[string][]*MatchRule{}
 	nsLibs = map[string]*Exports{}
 	ourExports, curNS = newExports(""), nil
 	libCache = map[string]*Exports{}
 	alreadyDidImport = nil
+	usedIDs = map[string]bool{}
+	expansions = 0
 
 	file := NewCarlaFile(info.Main)
 	return ResolveFile(&file)
