@@ -113,6 +113,8 @@ func tokenFromBuffer(file *CarlaFile, buff string, start uint64) Token {
 
 	if _, err := strconv.ParseInt(buff, 10, 64); err == nil {
 		kind = KInteger
+	} else if isPrefixedInt(buff) {
+		kind = KInteger
 	} else if _, err := strconv.ParseFloat(buff, 64); err == nil {
 		kind = KFloat
 	}
@@ -123,6 +125,21 @@ func tokenFromBuffer(file *CarlaFile, buff string, start uint64) Token {
 		Col:  getCol(file, start),
 		Lex:  buff,
 	}
+}
+
+// isPrefixedInt reconhece inteiros com prefixo: 0x1F, 0b101, 0o17.
+func isPrefixedInt(s string) bool {
+	if len(s) < 3 || s[0] != '0' {
+		return false
+	}
+
+	switch s[1] {
+	case 'x', 'X', 'b', 'B', 'o', 'O':
+		_, err := strconv.ParseInt(s, 0, 64)
+		return err == nil
+	}
+
+	return false
 }
 
 func isOperatorChar(char rune) bool {
@@ -199,6 +216,36 @@ func (file *CarlaFile) Next() Token {
 
 			file.Position += uint64(size)
 
+			// prefixo 0x / 0b / 0o: consome os dígitos da base (e '_')
+			if char == '0' && file.Position < file.Length {
+				prefix := file.Content[file.Position]
+
+				if prefix == 'x' || prefix == 'X' ||
+					prefix == 'b' || prefix == 'B' ||
+					prefix == 'o' || prefix == 'O' {
+					file.Position++
+
+					for file.Position < file.Length {
+						c := file.Content[file.Position]
+
+						if !(c == '_' ||
+							(c >= '0' && c <= '9') ||
+							(c >= 'a' && c <= 'f') ||
+							(c >= 'A' && c <= 'F')) {
+							break
+						}
+
+						file.Position++
+					}
+
+					return tokenFromBuffer(
+						file,
+						string(file.Content[start:file.Position]),
+						start,
+					)
+				}
+			}
+
 			for file.Position < file.Length {
 				char, size = utf8.DecodeRune(file.Content[file.Position:])
 
@@ -209,6 +256,12 @@ func (file *CarlaFile) Next() Token {
 
 				if char == '.' {
 					if hasDot {
+						break
+					}
+
+					// `0..3`: os dois pontos são o operador de range, não parte do número
+					if file.Position+1 < file.Length &&
+						file.Content[file.Position+1] == '.' {
 						break
 					}
 

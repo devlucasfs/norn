@@ -73,7 +73,12 @@ var (
 	errConstMember = errors.New("A const value needs an identifier after '.'")
 	errDefineName  = errors.New("@define needs an identifier as its name.")
 	errMatch       = errors.New("@match needs two blocks: @match { pattern } { template }")
-	errForSep      = errors.New("@for: 'sep' needs a string.")
+
+	errDefineValue = errors.New("@define NAME value; only accepts a literal (string, number, bool, nil) or a Norn value starting with '@'. Use @define NAME { ... } for arbitrary code.")
+	errRedefName   = errors.New("@redef needs an identifier as its name.")
+	errUndefName   = errors.New("@undef needs an identifier as its name.")
+	errIfBlock     = errors.New("@if/@elseif/@else need a block in { }")
+	errIfCond      = errors.New("@if/@elseif needs a condition before its { }")
 )
 
 // ---------------------------------------------------------------- helpers
@@ -1254,18 +1259,34 @@ type Macro struct {
 	Body   []Token
 }
 
-// PDefine trata:
-//
-//	@define NOME;                        (vazio)
-//	@define NOME valor;                  (até o ';' fora de agrupamentos)
-//	@define NOME { qualquer coisa }      (tudo dentro das chaves é a expansão)
-//	@define F(a, b: expr, c: |literal, expr|, r: []expr) { ... a ... b ... }
-//
-// No corpo, o nome do parâmetro é trocado pelo argumento. Também existem
-// `p::0` (item de tupla/lista), `p::len`, `a ## b` (cola) e `#p` (vira string).
-// Para a expansão ter chaves, escreva-as dentro: @define X { { ... } }.
-func PDefine(file *CarlaFile, start Token, our bool) {
-	name := AssertExpect(file, errDefineName, KIdentifier)
+// isLiteralTok diz se t é um literal (string, número, bool, nil).
+func isLiteralTok(t Token) bool {
+	switch t.Kind {
+	case KString, KInteger, KFloat, KBool, KNil:
+		return true
+	}
+	return false
+}
+
+// isNornValue: o valor de `@define NOME valor;` precisa ser um único literal
+// (com `-` opcional na frente de número) ou começar com `@` (valor norn).
+func isNornValue(body []Token) bool {
+	switch n := len(body); {
+	case n == 0:
+		return true
+	case strings.HasPrefix(body[0].Lex, "@"):
+		return true
+	case n == 1:
+		return isLiteralTok(body[0])
+	case n == 2:
+		return body[0].Lex == "-" && (body[1].Kind == KInteger || body[1].Kind == KFloat)
+	}
+	return false
+}
+
+// readDefine lê tudo depois do nome de um @define/@redef (parâmetros e corpo).
+// O corpo sem chaves e sem parâmetros (`@define NOME valor;`) só aceita valores norn.
+func readDefine(file *CarlaFile, name Token) (*Macro, Token) {
 	m := &Macro{Name: name.Lex}
 
 	next := file.Next()
@@ -1286,15 +1307,74 @@ func PDefine(file *CarlaFile, start Token, our bool) {
 	default:
 		file.Back(next)
 		body, end = readUntilSemi(file)
+
+		if !m.Func && !isNornValue(body) {
+			DefaultOutputs.Fatal(fmt.Errorf("%w (@define %s, got '%s')", errDefineValue, name.Lex, joinTokens(body)))
+		}
 	}
 
 	m.Body = normalize(body)
+	return m, end
+}
+
+// PDefine trata:
+//
+//	@define NOME;                        (vazio)
+//	@define NOME valor;                  (valor: um literal ou algo começado em @)
+//	@define NOME { qualquer coisa }      (tudo dentro das chaves é a expansão)
+//	@define F(a, b: expr, c: |literal, expr|, r: []expr) { ... a ... b ... }
+//
+// No corpo, o nome do parâmetro é trocado pelo argumento. Também existem
+// `p::0` (item de tupla/lista), `p::len`, `a ## b` (cola) e `#p` (vira string).
+// Para a expansão ter chaves, escreva-as dentro: @define X { { ... } }.
+// Definir um nome que já existe é erro: para trocar o valor use @redef.
+func PDefine(file *CarlaFile, start Token, our bool) {
+	name := AssertExpect(file, errDefineName, KIdentifier)
+	if _, exists := Macros[name.Lex]; exists {
+		fatalf("@define %s: already defined, use @redef to change it (or @undef to remove it)", name.Lex)
+	}
+
+	m, end := readDefine(file, name)
 	Macros[m.Name] = m
 	if our {
 		ourScope().Macros[m.Name] = m
 	}
 
 	replaceKeep(file, start, span(end, 1), "")
+}
+
+// PRedef troca um @define que já existe (mesma sintaxe do @define).
+// Se o nome já tinha sido exportado com `our` (ou se é `our @redef`), o export também é trocado.
+func PRedef(file *CarlaFile, start Token, our bool) {
+	name := AssertExpect(file, errRedefName, KIdentifier)
+	if _, exists := Macros[name.Lex]; !exists {
+		fatalf("@redef %s: it isn't a @define yet, use @define first", name.Lex)
+	}
+
+	m, end := readDefine(file, name)
+	Macros[m.Name] = m
+
+	if exported := ourScope().Macros; our || exported[m.Name] != nil {
+		exported[m.Name] = m
+	}
+
+	replaceKeep(file, start, span(end, 1), "")
+}
+
+// PUndef trata `@undef NOME;`: remove o @define (e o export `our`). Nome que
+// não existe passa em silêncio, como no C; const não pode ser removida.
+func PUndef(file *CarlaFile, start Token) {
+	name := AssertExpect(file, errUndefName, KIdentifier)
+	semi := AssertExpect(file, errSemi, KSemi)
+
+	if _, ok := Macros[name.Lex]; ok {
+		delete(Macros, name.Lex)
+		delete(ourScope().Macros, name.Lex)
+	} else if _, isConst := Defines[name.Lex]; isConst {
+		fatalf("@undef %s: it is a const, only @define can be removed", name.Lex)
+	}
+
+	replaceKeep(file, start, span(semi, 1), "")
 }
 
 func parseParams(file *CarlaFile, macro string) []Param {
@@ -1416,7 +1496,7 @@ func member(v Val, toks []Token, j int) (string, int) {
 }
 
 // substitute monta o corpo trocando os nomes de env pelos valores.
-// bare: nomes soltos (corpo de @define); senão, só `$nome` (corpo de @for).
+// bare: nomes soltos (corpo de @define); senão, só `$nome` (corpo de @for/@zip).
 func substitute(body []Token, env map[string]Val, bare bool) string {
 	var e emitter
 
@@ -1459,7 +1539,287 @@ func substitute(body []Token, env map[string]Val, bare bool) string {
 	return e.b.String()
 }
 
-// ---------------------------------------------------------------- @for
+// ---------------------------------------------------------------- @if
+
+// Operadores de comparação são palavras (eq ne lt le gt ge), assim não
+// dependem de como o lexer quebra `==`, `<=` etc.
+var cmpOps = map[string]bool{"eq": true, "ne": true, "lt": true, "le": true, "gt": true, "ge": true}
+
+// defineValue devolve o valor de um nome (macro ou const) e se ele existe.
+func defineValue(name string) (string, bool) {
+	if m, ok := Macros[name]; ok {
+		return joinTokens(m.Body), true
+	}
+	if v, ok := Defines[name]; ok {
+		return v, true
+	}
+	return "", false
+}
+
+type operand struct {
+	text    string
+	ident   bool // veio de um nome
+	defined bool // literais sempre existem
+}
+
+func (o operand) truthy() bool {
+	if o.ident {
+		return o.defined
+	}
+	switch o.text {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	fatalf("@if: '%s' isn't a condition (use a name, true/false or a comparison)", o.text)
+	return false
+}
+
+func cmpInt(a int64, op string, b int64) bool {
+	switch op {
+	case "eq":
+		return a == b
+	case "ne":
+		return a != b
+	case "lt":
+		return a < b
+	case "le":
+		return a <= b
+	case "gt":
+		return a > b
+	}
+	return a >= b
+}
+
+func compareOperands(a operand, op string, b operand) bool {
+	if !a.defined || !b.defined { // nome indefinido é diferente de tudo
+		return op == "ne"
+	}
+
+	if x, err := strconv.ParseInt(a.text, 0, 64); err == nil {
+		if y, err := strconv.ParseInt(b.text, 0, 64); err == nil {
+			return cmpInt(x, op, y)
+		}
+	}
+
+	switch op {
+	case "eq":
+		return a.text == b.text
+	case "ne":
+		return a.text != b.text
+	}
+	fatalf("@if: '%s' only works with integers (got %s and %s)", op, a.text, b.text)
+	return false
+}
+
+type condParser struct {
+	toks []Token
+	i    int
+}
+
+// fail é o fatalf do parser de condição: mostra a condição inteira que foi lida,
+// com os tokens separados por | (para ver exatamente o que o lexer entregou).
+func (p *condParser) fail(format string, args ...any) {
+	parts := make([]string, len(p.toks))
+	for i, t := range p.toks {
+		parts[i] = t.Lex
+	}
+	fatalf(format+" [condition tokens: %s]", append(args, strings.Join(parts, " | "))...)
+}
+
+func (p *condParser) more() bool { return p.i < len(p.toks) }
+
+func (p *condParser) peekLex() string {
+	if !p.more() {
+		return ""
+	}
+	return p.toks[p.i].Lex
+}
+
+func (p *condParser) next() Token {
+	if !p.more() {
+		p.fail("@if: the condition ended too early")
+	}
+	t := p.toks[p.i]
+	p.i++
+	return t
+}
+
+func (p *condParser) operand() operand {
+	t := p.next()
+
+	switch {
+	case t.Lex == "-" && p.more() && (p.toks[p.i].Kind == KInteger || p.toks[p.i].Kind == KFloat):
+		return operand{text: "-" + p.next().Lex, defined: true}
+	case isLiteralTok(t) || t.Lex == "true" || t.Lex == "false":
+		return operand{text: t.Lex, defined: true}
+	case strings.HasPrefix(t.Lex, "@"):
+		return operand{text: t.Lex, defined: true}
+	case t.Kind == KIdentifier:
+		v, ok := defineValue(t.Lex)
+		return operand{text: v, ident: true, defined: ok}
+	}
+
+	p.fail("@if: unexpected '%s' in the condition", t.Lex)
+	return operand{}
+}
+
+func (p *condParser) unary() bool {
+	switch p.peekLex() {
+	case "not":
+		p.i++
+		return !p.unary()
+	case "(":
+		p.i++
+		v := p.or()
+		if p.next().Lex != ")" {
+			p.fail("@if: expected ')'")
+		}
+		return v
+	}
+
+	left := p.operand()
+	op := p.peekLex()
+	if !cmpOps[op] {
+		return left.truthy()
+	}
+	p.i++
+	return compareOperands(left, op, p.operand())
+}
+
+func (p *condParser) and() bool {
+	v := p.unary()
+	for p.peekLex() == "and" {
+		p.i++
+		r := p.unary() // sempre lê, para consumir os tokens
+		v = v && r
+	}
+	return v
+}
+
+func (p *condParser) or() bool {
+	v := p.and()
+	for p.peekLex() == "or" {
+		p.i++
+		r := p.and()
+		v = v || r
+	}
+	return v
+}
+
+func evalCond(toks []Token) bool {
+	if len(toks) == 0 {
+		DefaultOutputs.Fatal(errIfCond)
+	}
+
+	p := &condParser{toks: toks}
+	v := p.or()
+	if p.more() {
+		p.fail("@if: unexpected '%s' in the condition", p.peekLex())
+	}
+	return v
+}
+
+// readCond lê a condição até o `{` que abre o bloco (fora de parênteses).
+func readCond(file *CarlaFile, what string) ([]Token, Token) {
+	var toks []Token
+	for depth := 0; ; {
+		t := file.Next()
+
+		switch {
+		case t.Kind == KEOF:
+			fatalf("%s: missing the { } block", what)
+		case t.Lex == "{" && depth == 0:
+			return toks, t
+		case t.Lex == ";" || t.Lex == "}":
+			fatalf("%s: found '%s' before the { block, the condition read so far was '%s'", what, t.Lex, joinTokens(toks))
+		case t.Lex == "(":
+			depth++
+		case t.Lex == ")":
+			depth--
+		}
+		toks = append(toks, t)
+	}
+}
+
+// PIf trata
+//
+//	@if COND { ... } @elseif COND { ... } @else { ... }
+//
+// COND aceita: `NOME` (verdadeiro se NOME está definido), `true`/`false`,
+// comparações `NOME eq valor` (eq ne lt le gt ge; inteiros comparam como
+// número, o resto como texto, aspas incluídas), `not`, `and`, `or` e `( )`.
+// Um operando pode ser literal, `@valor` ou outro nome (vale o valor dele).
+// Só o ramo escolhido sobrevive e é reescaneado: @define dentro de ramo
+// descartado nunca é registrado, e condições depois do ramo escolhido não
+// são avaliadas.
+func PIf(file *CarlaFile, start Token) {
+	var chosen []Token
+	taken := false
+
+	cond, open := readCond(file, "@if")
+
+	var end Token
+	for {
+		body, closing := readGroup(file, open)
+		end = closing
+
+		if !taken && evalCond(cond) {
+			chosen, taken = body, true
+		}
+
+		next := file.Next()
+		if next.Lex == "@elseif" {
+			cond, open = readCond(file, "@elseif")
+			continue
+		}
+		if next.Lex == "@else" {
+			body, end = readGroup(file, expectLex(file, "{", errIfBlock))
+			if !taken {
+				chosen = body
+			}
+			break
+		}
+
+		file.Back(next)
+		break
+	}
+
+	bump("@if")
+	replaceKeep(file, start, span(end, 1), joinTokens(chosen))
+}
+
+// ---------------------------------------------------------------- @for / @zip
+
+// loopTail lê `sep "..."` (opcional) e o corpo { }, comum a @for e @zip.
+func loopTail(file *CarlaFile, what string) (string, []Token, Token) {
+	sep := " "
+	next := file.Next()
+	if next.Lex == "sep" {
+		str := AssertExpect(file, fmt.Errorf("%s: 'sep' needs a string.", what), KString)
+		sep = strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\"`, `"`, `\\`, `\`).Replace(trimQuotes(str.Lex))
+		next = file.Next()
+	}
+	if next.Lex != "{" {
+		fatalf("%s needs a body in { }", what)
+	}
+
+	body, end := readGroup(file, next)
+	return sep, normalize(body), end
+}
+
+// runLoop expande o corpo uma vez por env (com `$_index`) e agenda a troca.
+func runLoop(file *CarlaFile, what string, start, end Token, sep string, body []Token, envs []map[string]Val) {
+	pieces := make([]string, len(envs))
+	for idx, env := range envs {
+		env["_index"] = intVal(int64(idx))
+		pieces[idx] = substitute(body, env, false)
+	}
+
+	bump(what)
+	replaceKeep(file, start, span(end, 1), strings.Join(pieces, sep))
+}
 
 // PFor trata um for em tempo de compilação:
 //
@@ -1477,26 +1837,11 @@ func PFor(file *CarlaFile, start Token) {
 		fatalf("@for: expected 'in', got '%s'", in.Lex)
 	}
 	items := forItems(file)
+	sep, body, end := loopTail(file, "@for")
 
-	sep := " "
-	next := file.Next()
-	if next.Lex == "sep" {
-		sep = strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\"`, `"`, `\\`, `\`).
-			Replace(trimQuotes(AssertExpect(file, errForSep, KString).Lex))
-		next = file.Next()
-	}
-	if next.Lex != "{" {
-		fatalf("@for needs a body in { }")
-	}
-
-	body, end := readGroup(file, next)
-	body = normalize(body)
-
-	pieces := make([]string, 0, len(items))
+	envs := make([]map[string]Val, len(items))
 	for idx, item := range items {
-		env := map[string]Val{
-			"_index": {Toks: []Token{{Lex: strconv.Itoa(idx), Kind: KInteger}}},
-		}
+		env := map[string]Val{}
 
 		if len(vars) == 1 {
 			env[vars[0]] = item
@@ -1508,12 +1853,71 @@ func PFor(file *CarlaFile, start Token) {
 				env[name] = item.Items[k]
 			}
 		}
-
-		pieces = append(pieces, substitute(body, env, false))
+		envs[idx] = env
 	}
 
-	bump("@for")
-	replaceKeep(file, start, span(end, 1), strings.Join(pieces, sep))
+	runLoop(file, "@for", start, end, sep, body, envs)
+}
+
+func zipVars(file *CarlaFile) []string {
+	var vars []string
+	for {
+		vars = append(vars, AssertExpect(file, nil, KIdentifier).Lex)
+
+		n := file.Next()
+		if n.Lex == "in" {
+			return vars
+		}
+		if n.Lex != "," {
+			fatalf("@zip: expected ',' or 'in', got '%s'", n.Lex)
+		}
+	}
+}
+
+// PZip itera várias listas ao mesmo tempo, como um @for:
+//
+//	@zip a, b in (1, 2, 3), (x, y, z) sep ", " { $a: $b }     ->  1: x, 2: y, 3: z
+//	@zip i, n in range(3), (aa, bb, cc) { int $n = $i; }
+//
+// Cada lista aceita a mesma sintaxe do @for (range(...), (a, b, c), a..b, a..=b),
+// uma por nome, e todas precisam ter o mesmo tamanho. Um item tupla pode ser
+// aberto com `$a::0`, e `$_index` é o índice da volta.
+func PZip(file *CarlaFile, start Token) {
+	vars := zipVars(file)
+
+	var lists [][]Val
+	for {
+		lists = append(lists, forItems(file))
+
+		next := file.Next()
+		if next.Lex != "," {
+			file.Back(next)
+			break
+		}
+	}
+
+	if len(lists) != len(vars) {
+		fatalf("@zip: %d names but %d lists", len(vars), len(lists))
+	}
+	size := len(lists[0])
+	for i, l := range lists {
+		if len(l) != size {
+			fatalf("@zip: list %d has %d items, but list 1 has %d", i+1, len(l), size)
+		}
+	}
+
+	sep, body, end := loopTail(file, "@zip")
+
+	envs := make([]map[string]Val, size)
+	for idx := range envs {
+		env := map[string]Val{}
+		for k, name := range vars {
+			env[name] = lists[k][idx]
+		}
+		envs[idx] = env
+	}
+
+	runLoop(file, "@zip", start, end, sep, body, envs)
 }
 
 func forVars(file *CarlaFile) []string {
@@ -2007,8 +2411,9 @@ func renderTemplate(e *emitter, rule *MatchRule, toks []Token, env *Env) {
 
 // ---------------------------------------------------------------- demais builtins
 
-// POur trata `our const ...` e `our @define ...`. Devolve false se o `our` não
-// vem antes disso (nesse caso ele passa intacto, como um identificador comum).
+// POur trata `our const ...`, `our @define ...` e `our @redef ...`. Devolve
+// false se o `our` não vem antes disso (nesse caso ele passa intacto, como um
+// identificador comum).
 func POur(file *CarlaFile, our Token) bool {
 	next := peek(file)
 
@@ -2019,6 +2424,9 @@ func POur(file *CarlaFile, our Token) bool {
 	case next.Lex == "@define":
 		file.Next()
 		PDefine(file, our, true)
+	case next.Lex == "@redef":
+		file.Next()
+		PRedef(file, our, true)
 	default:
 		return false
 	}
@@ -2097,11 +2505,26 @@ func dispatchIdentifier(file *CarlaFile, data, prev Token) {
 	case "@define":
 		PDefine(file, data, false)
 		return
+	case "@redef":
+		PRedef(file, data, false)
+		return
+	case "@undef":
+		PUndef(file, data)
+		return
+	case "@if":
+		PIf(file, data)
+		return
+	case "@else", "@elseif":
+		fatalf("%s without a matching @if", data.Lex)
+		return
 	case "@match":
 		PMatch(file, data)
 		return
 	case "@for":
 		PFor(file, data)
+		return
+	case "@zip":
+		PZip(file, data)
 		return
 	}
 
@@ -2163,6 +2586,7 @@ func Runner(file *CarlaFile) {
 func ResolveFile(file *CarlaFile) []byte {
 	for {
 		file.Position, file.Line = 0, 0
+		file.back = nil // tokens devolvidos na passada anterior ficaram velhos
 		file.Length = uint64(len(file.Content))
 
 		Runner(file)
