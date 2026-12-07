@@ -17,6 +17,8 @@ type CarlaFile struct {
 	Position uint64
 	Length   uint64
 	Line     uint64
+	GapStart uint64
+	GapEnd   uint64
 	Content  []byte
 	back     []Token
 }

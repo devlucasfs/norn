@@ -38,10 +38,11 @@ const (
 )
 
 type Token struct {
-	Kind uint64
-	Line uint64
-	Col  uint64
-	Lex  string
+	Kind   uint64
+	Line   uint64
+	Col    uint64
+	Offset uint64
+	Lex    string
 }
 
 type TokenLex struct {
@@ -82,12 +83,17 @@ func LexerInit() {
 func getCol(file *CarlaFile, start uint64) uint64 {
 	col := uint64(0)
 
-	for i := start; i > 0; i-- {
+	for i := start; i > 0; {
+		if file.GapEnd > file.GapStart && i == file.GapEnd {
+			i = file.GapStart
+			continue
+		}
 		if file.Content[i-1] == '\n' {
 			break
 		}
 
 		col++
+		i--
 	}
 
 	return col
@@ -101,10 +107,11 @@ func tokenFromBuffer(file *CarlaFile, buff string, start uint64) Token {
 	for _, token := range Tokens {
 		if string(token.Data) == buff {
 			return Token{
-				Kind: token.Kind,
-				Line: file.Line,
-				Col:  getCol(file, start),
-				Lex:  buff,
+				Kind:   token.Kind,
+				Line:   file.Line,
+				Col:    getCol(file, start),
+				Offset: start,
+				Lex:    buff,
 			}
 		}
 	}
@@ -120,10 +127,11 @@ func tokenFromBuffer(file *CarlaFile, buff string, start uint64) Token {
 	}
 
 	return Token{
-		Kind: kind,
-		Line: file.Line,
-		Col:  getCol(file, start),
-		Lex:  buff,
+		Kind:   kind,
+		Line:   file.Line,
+		Col:    getCol(file, start),
+		Offset: start,
+		Lex:    buff,
 	}
 }
 
@@ -309,10 +317,11 @@ func (file *CarlaFile) Next() Token {
 			}
 
 			return Token{
-				Kind: KString,
-				Line: file.Line,
-				Col:  getCol(file, start),
-				Lex:  string(file.Content[start:file.Position]),
+				Kind:   KString,
+				Line:   file.Line,
+				Col:    getCol(file, start),
+				Offset: start,
+				Lex:    string(file.Content[start:file.Position]),
 			}
 		}
 
@@ -320,10 +329,11 @@ func (file *CarlaFile) Next() Token {
 			file.Position += uint64(size)
 
 			return Token{
-				Kind: KLeftParen,
-				Line: file.Line,
-				Col:  getCol(file, start),
-				Lex:  "(",
+				Kind:   KLeftParen,
+				Line:   file.Line,
+				Col:    getCol(file, start),
+				Offset: start,
+				Lex:    "(",
 			}
 		}
 
@@ -331,10 +341,11 @@ func (file *CarlaFile) Next() Token {
 			file.Position += uint64(size)
 
 			return Token{
-				Kind: KRightParen,
-				Line: file.Line,
-				Col:  getCol(file, start),
-				Lex:  ")",
+				Kind:   KRightParen,
+				Line:   file.Line,
+				Col:    getCol(file, start),
+				Offset: start,
+				Lex:    ")",
 			}
 		}
 
@@ -342,10 +353,11 @@ func (file *CarlaFile) Next() Token {
 			file.Position += uint64(size)
 
 			return Token{
-				Kind: KSemi,
-				Line: file.Line,
-				Col:  getCol(file, start),
-				Lex:  ";",
+				Kind:   KSemi,
+				Line:   file.Line,
+				Col:    getCol(file, start),
+				Offset: start,
+				Lex:    ";",
 			}
 		}
 
@@ -353,10 +365,11 @@ func (file *CarlaFile) Next() Token {
 			file.Position += uint64(size)
 
 			return Token{
-				Kind: KComma,
-				Line: file.Line,
-				Col:  getCol(file, start),
-				Lex:  ",",
+				Kind:   KComma,
+				Line:   file.Line,
+				Col:    getCol(file, start),
+				Offset: start,
+				Lex:    ",",
 			}
 		}
 
@@ -371,19 +384,21 @@ func (file *CarlaFile) Next() Token {
 						file.Position += uint64(nextSize)
 
 						return Token{
-							Kind: KDettach,
-							Line: file.Line,
-							Col:  getCol(file, start),
-							Lex:  "..",
+							Kind:   KDettach,
+							Line:   file.Line,
+							Col:    getCol(file, start),
+							Offset: start,
+							Lex:    "..",
 						}
 					}
 				}
 
 				return Token{
-					Kind: KUnknown,
-					Line: file.Line,
-					Col:  getCol(file, start),
-					Lex:  ".",
+					Kind:   KUnknown,
+					Line:   file.Line,
+					Col:    getCol(file, start),
+					Offset: start,
+					Lex:    ".",
 				}
 			}
 
@@ -407,17 +422,19 @@ func (file *CarlaFile) Next() Token {
 		file.Position += uint64(size)
 
 		return Token{
-			Kind: KUnknown,
-			Line: file.Line,
-			Col:  getCol(file, start),
-			Lex:  string(file.Content[start:file.Position]),
+			Kind:   KUnknown,
+			Line:   file.Line,
+			Col:    getCol(file, start),
+			Offset: start,
+			Lex:    string(file.Content[start:file.Position]),
 		}
 	}
 
 	return Token{
-		Kind: KEOF,
-		Line: file.Line,
-		Col:  0,
-		Lex:  "",
+		Kind:   KEOF,
+		Line:   file.Line,
+		Col:    0,
+		Offset: file.Length,
+		Lex:    "",
 	}
 }

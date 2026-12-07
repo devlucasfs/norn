@@ -57,9 +57,35 @@ func ReplaceSlice(content []byte, replace ReplaceTokens) []byte {
 }
 
 func ReplaceAll(content []byte, replacements []ReplaceTokens) []byte {
-	for i := len(replacements) - 1; i >= 0; i-- {
-		content = ReplaceSlice(content, replacements[i])
+	if len(replacements) == 0 {
+		return content
 	}
 
-	return content
+	out := make([]byte, 0, len(content))
+	last := 0
+
+	for _, r := range replacements {
+		start := int(r.Start.Offset)
+		end := int(r.End.Offset)
+
+		if start < last {
+			start = last
+		}
+		if end < start {
+			end = start
+		}
+		if start > len(content) {
+			start = len(content)
+		}
+		if end > len(content) {
+			end = len(content)
+		}
+
+		out = append(out, content[last:start]...)
+		out = append(out, r.Code...)
+		last = end
+	}
+
+	out = append(out, content[last:]...)
+	return out
 }

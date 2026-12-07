@@ -21,6 +21,12 @@ const (
 	maxLoopSize   = 1 << 20
 )
 
+// Tipos de CarlaFile.Position e CarlaFile.Line (ajuste se forem outros).
+type (
+	posT  = uint64
+	lineT = uint64
+)
+
 // Exports guarda o que um arquivo marcou com `our`: é o que sobrevive ao pop
 // e fica acessível, pelo namespace, para quem importa a lib.
 // Sub guarda os namespaces de `extend lib.a.b { our ... }`.
@@ -30,6 +36,8 @@ type Exports struct {
 	Path    string // caminho do arquivo da lib
 	Defines map[string]string
 	Macros  map[string]*Macro
+	Consts  map[string]bool   // `our const` que continuam como declaração real (expressão, tipo...)
+	All     map[string]string // todos os consts do escopo da lib (our ou não), preenchido ao fim da resolução
 	Sub     map[string]*Exports
 }
 
@@ -38,6 +46,7 @@ func newExports(name string) *Exports {
 		Name:    name,
 		Defines: map[string]string{},
 		Macros:  map[string]*Macro{},
+		Consts:  map[string]bool{},
 		Sub:     map[string]*Exports{},
 	}
 }
@@ -54,7 +63,7 @@ var (
 	curNS      []string                    // namespace do `extend` em que o Runner está
 
 	// Estado global da compilação.
-	alreadyDidImport []string
+	alreadyDidImport = map[string]bool{}    // arquivos já importados (set: busca O(1))
 	libCache         = map[string]*Exports{} // libs já resolvidas, por caminho
 	usedIDs          = map[string]bool{}
 	expansions       int
@@ -68,13 +77,13 @@ var (
 	// `our ..@import("x")`: o que o arquivo reexporta para quem o importa
 	fnReexports = map[string]map[string]bool{}
 	typeOwners  = map[string][]string{} // nome de tipo -> caminhos que o declaram
-	curFile   string                  // arquivo (pelos @pushfile/@popfile) em que o Runner está
+	curFile     string                  // arquivo (pelos @pushfile/@popfile) em que o Runner está
 	// arquivo base da resolução em andamento (o Runner começa nele a cada passada)
 	resolveBase string
 
 	pragmaAlways = regexp.MustCompile(`^@pragma\s+always$`)
 	outsideDown  = regexp.MustCompile(`^@outside\s+down(\s|\{|;|$)`)
-	outsideUp    = regexp.MustCompile(`^@outside(\s|\{|;|$)`)
+	outsideUp = regexp.MustCompile(`^@outside(\s|\{|;|$)`)
 
 	// Tokens depois dos quais um identificador nunca é trocado por um define/macro.
 	noDefineAfter = []string{"using", "ns_using", "const", "."}
@@ -113,9 +122,10 @@ func replace(file *CarlaFile, start, end Token, code string) {
 	file.Slice = append(file.Slice, ReplaceTokens{Start: start, End: end, Code: code})
 }
 
-// span devolve uma cópia de t com a coluna avançada em n (para marcar o fim de um token).
+// span devolve uma cópia de t com a coluna e o offset avançados em n (para marcar o fim de um token).
 func span(t Token, n int) Token {
 	t.Col += uint64(n)
+	t.Offset += uint64(n)
 	return t
 }
 
@@ -817,8 +827,11 @@ func resolveScoped(path, text string, mod *Exports) []byte {
 	file := NewCarlaFile(path)
 	file.Content = []byte(text)
 
+	resolved := ResolveFile(&file)
+	mod.All = Defines // todos os consts da lib: `ns.CONST` vale mesmo sem `our`
+
 	// ainda dentro do escopo (nsLibs da lib): o passo final precisa dele
-	return finalizeFunctions(ResolveFile(&file), path, false)
+	return finalizeFunctions(resolved, path, false)
 }
 
 // DefineConst registra uma const em Defines; com our, também a exporta.
@@ -852,22 +865,26 @@ func ourScope() *Exports {
 	return e
 }
 
+// extendFrame é um nó de uma pilha encadeada imutável: copiar o nsTracker é
+// O(1) e os snapshots do Runner nunca enxergam mudanças posteriores.
 type extendFrame struct {
-	path  []string
-	depth int
+	path   []string
+	depth  int
+	parent *extendFrame
 }
 
 // nsTracker acompanha, token a token, em qual bloco `extend a.b { ... }` o Runner está.
+// É um valor barato de copiar (ver scanState).
 type nsTracker struct {
 	depth   int
-	frames  []extendFrame
+	frames  *extendFrame
 	path    []string
 	pending bool // viu `extend` e ainda está lendo o caminho
 }
 
 func (t *nsTracker) current() []string {
-	if n := len(t.frames); n > 0 {
-		return t.frames[n-1].path
+	if t.frames != nil {
+		return t.frames.path
 	}
 	return nil
 }
@@ -878,16 +895,18 @@ func (t *nsTracker) feed(tok Token) {
 		t.pending, t.path = true, nil
 	case t.pending && tok.Lex == ".":
 	case t.pending && tok.Kind == KIdentifier:
-		t.path = append(t.path, tok.Lex)
+		// capacidade fixada: o append sempre copia, então snapshots antigos
+		// que compartilham o array nunca são sobrescritos
+		t.path = append(t.path[:len(t.path):len(t.path)], tok.Lex)
 	case tok.Lex == "{":
 		t.depth++
 		if t.pending {
-			t.frames = append(t.frames, extendFrame{t.path, t.depth})
+			t.frames = &extendFrame{path: t.path, depth: t.depth, parent: t.frames}
 		}
 		t.pending = false
 	case tok.Lex == "}":
-		if n := len(t.frames); n > 0 && t.frames[n-1].depth == t.depth {
-			t.frames = t.frames[:n-1]
+		if t.frames != nil && t.frames.depth == t.depth {
+			t.frames = t.frames.parent
 		}
 		t.depth--
 	default:
@@ -919,7 +938,7 @@ func ValidatePath(filename string) string {
 }
 
 func GetFileContent(path string, bypass bool) string {
-	if !bypass && slices.Contains(alreadyDidImport, path) {
+	if !bypass && alreadyDidImport[path] {
 		return ""
 	}
 
@@ -931,7 +950,7 @@ func GetFileContent(path string, bypass bool) string {
 	}
 
 	if !bypass {
-		alreadyDidImport = append(alreadyDidImport, path)
+		alreadyDidImport[path] = true
 	}
 	return text
 }
@@ -1160,7 +1179,7 @@ func ConstImportNamespace(file *CarlaFile, namespace, str string, fields []strin
 	mod := libCache[filePath]
 
 	if mod == nil {
-		if slices.Contains(alreadyDidImport, filePath) {
+		if alreadyDidImport[filePath] {
 			fatalf("'%s' was already imported without a namespace, it can't also be imported as '%s'", lib, namespace)
 		}
 
@@ -1230,33 +1249,42 @@ func ConstImport(file *CarlaFile, name, _const Token, our bool) {
 	ConstImportNamespace(file, name.Lex, str.Lex, path, _const, semi, our)
 }
 
-// ConstValue trata `const x := <valor>;`: apaga a declaração e registra x em
-// Defines, para os usos serem trocados nas próximas passadas. Aceita um valor
-// simples ou um caminho com pontos (a.b.c) seguido de ';'; qualquer outra
-// forma (chamadas, operadores) passa intacta.
-func ConstValue(file *CarlaFile, name, value, _const Token, our bool) {
-	if value.Lex == name.Lex {
-		fatalf("const '%s' refers to itself", name.Lex)
+// exportPlainConst trata um `our const` que não vira define: a declaração
+// continua no código (o `our` some) e o nome fica exportado, para que
+// `ns.NOME` vire `NOME`, como nas funções.
+func exportPlainConst(file *CarlaFile, our, name Token) {
+	ourScope().Consts[name.Lex] = true
+	replace(file, our, span(our, len(our.Lex)), "")
+}
+
+// ConstExpr trata `const x := <expressão>;`: a expressão inteira, até o ';',
+// vira o valor de x e é colada onde x for usado (como um @define). Nomes que
+// já são const são trocados na hora, para o valor continuar válido fora do
+// escopo da lib (`our const b := a.x;` exporta o valor final de a).
+func ConstExpr(file *CarlaFile, name, _const Token, our bool) {
+	body, semi := readUntilSemi(file)
+	if len(body) == 0 {
+		fatalf("const '%s' needs a value", name.Lex)
+	}
+	body = normalize(body)
+
+	var e emitter
+	for i, t := range body {
+		text := t.Lex
+
+		if t.Kind == KIdentifier && !(i > 0 && body[i-1].Lex == ".") {
+			if t.Lex == name.Lex {
+				fatalf("const '%s' refers to itself", name.Lex)
+			}
+			if target, ok := Defines[t.Lex]; ok {
+				text = target
+			}
+		}
+		e.put(text, t)
 	}
 
-	var members strings.Builder
-	next := file.Next()
-	for ; next.Lex == "."; next = file.Next() {
-		members.WriteString("." + AssertExpect(file, errConstMember, KIdentifier).Lex)
-	}
-
-	if next.Kind != KSemi {
-		file.Back(next)
-		return
-	}
-
-	head := value.Lex
-	if resolved, ok := Defines[head]; ok {
-		head = resolved // const b := a.x;  ->  usa o valor final de a
-	}
-	DefineConst(name.Lex, head+members.String(), our)
-
-	replaceKeep(file, _const, span(next, 1), "")
+	DefineConst(name.Lex, e.b.String(), our)
+	replaceKeep(file, _const, span(semi, 1), "")
 }
 
 // PConst trata `const ...`. Em `our const`, data é o token `our`, para que ele
@@ -1264,6 +1292,10 @@ func ConstValue(file *CarlaFile, name, value, _const Token, our bool) {
 func PConst(file *CarlaFile, data Token, our bool) {
 	name := AssertExpect(file, errConstName, KIdentifier)
 	if AssertExpect(file, nil, KGenericSign, KSign).Kind != KGenericSign {
+		// `const X: int = 5;` (com tipo): continua sendo uma declaração real
+		if our {
+			exportPlainConst(file, data, name)
+		}
 		return
 	}
 
@@ -1271,12 +1303,13 @@ func PConst(file *CarlaFile, data Token, our bool) {
 		return // `const x := \@import(...)`: fica para a próxima passada
 	}
 
-	id := expectValue(file)
-	if id.Kind == KIdentifier && id.Lex == "@import" {
+	if n := peek(file); n.Kind == KIdentifier && n.Lex == "@import" {
+		file.Next()
 		ConstImport(file, name, data, our)
-	} else {
-		ConstValue(file, name, id, data, our)
+		return
 	}
+
+	ConstExpr(file, name, data, our)
 }
 
 // ---------------------------------------------------------------- @define
@@ -2704,6 +2737,16 @@ func matchGroup(s *fileStream, n pnode, binds map[string]Val, reps map[string]*R
 func tryMatches(file *CarlaFile, data Token) bool {
 	for _, rule := range Matches[data.Lex] {
 		st := newFileStream(file)
+
+		// saída antecipada: se o padrão continua com um literal que já não
+		// bate com o próximo token, nem monta o Env (é o que matchLit faria)
+		if len(rule.Nodes) > 0 && rule.Nodes[0].kind == pLit {
+			if t := st.Peek(); !strings.HasPrefix(rule.Nodes[0].lit, t.Lex) {
+				st.Abort()
+				continue
+			}
+		}
+
 		env := &Env{
 			Binds: map[string]Val{},
 			Reps:  map[string]*RepVal{},
@@ -2935,6 +2978,18 @@ func PNamespaceMember(file *CarlaFile, data Token) {
 			expandMacro(file, m, data, name)
 			return
 		}
+		if ns.Consts[name.Lex] {
+			// o const continua declarado no código (a lib entra inline), então
+			// `ns.X` vira só `X`, como `ns.f` das funções
+			replace(file, data, span(name, len(name.Lex)), name.Lex)
+			return
+		}
+
+		if target, found := ns.All[name.Lex]; found {
+			// const da lib que não foi marcado com `our`: a expressão é colada igual
+			replace(file, data, span(name, len(name.Lex)), target)
+			return
+		}
 
 		ns = ns.Sub[name.Lex] // desce: lib.routines.CRoutineDefault...
 	}
@@ -3026,6 +3081,24 @@ func findFn(path, name string, seen map[string]bool) *FnLib {
 	}
 	for r := range fnReexports[path] {
 		if lib := findFn(r, name, seen); lib != nil {
+			return lib
+		}
+	}
+	return nil
+}
+
+// findType acha, em path ou nos arquivos que ele reexporta, a lib que declara o tipo name.
+func findType(path, name string, seen map[string]bool) *FnLib {
+	if seen[path] {
+		return nil
+	}
+	seen[path] = true
+
+	if lib := fnLibs[path]; lib != nil && lib.Types[name] {
+		return lib
+	}
+	for r := range fnReexports[path] {
+		if lib := findType(r, name, seen); lib != nil {
 			return lib
 		}
 	}
@@ -3282,7 +3355,7 @@ func fnDefAt(toks []ftok, i int) (string, bool) {
 }
 
 const (
-	unfoldKeyword = "unfold"  // começa cada forward reference gerada
+	unfoldKeyword = "unfold" // começa cada forward reference gerada
 	unfoldsFile   = "unfolds" // arquivo falso (@pushfile) que embrulha todas elas
 )
 
@@ -3623,6 +3696,10 @@ func finalizeFunctions(content []byte, base string, root bool) []byte {
 
 				edits = append(edits, edit{t.start, toks[i+2].end, name})
 				i += 2
+			} else if findType(mod.Path, name, map[string]bool{}) != nil {
+				// `ns.Tipo` -> `Tipo` (tipos não passam pelo @export)
+				edits = append(edits, edit{t.start, toks[i+2].end, name})
+				i += 2
 			}
 			continue
 		}
@@ -3916,72 +3993,137 @@ func dispatchIdentifier(file *CarlaFile, data, prev Token, member bool) {
 	}
 }
 
-func Runner(file *CarlaFile) {
-	var (
-		prev, prev2 Token
-		ns          nsTracker
-		files       = []string{resolveBase}
-	)
+// ---------------------------------------------------------------- resolução em passada única (gap buffer)
+
+// pathNode é um nó da pilha imutável de arquivos (@pushfile/@popfile): copiar
+// o estado do Runner é O(1).
+type pathNode struct {
+	path   string
+	parent *pathNode
+}
+
+// scanState é tudo o que o ResolveFile carrega de um token para o outro.
+type scanState struct {
+	pos         posT
+	line        lineT
+	ns          nsTracker
+	files       *pathNode
+	prev, prev2 Token
+}
+
+type gapBuf struct {
+	file     *CarlaFile
+	gapStart uint64
+	gapEnd   uint64
+}
+
+// commit move os bytes já resolvidos [gapEnd, safePos) para o prefixo de saída [0, gapStart).
+func (g *gapBuf) commit(safePos uint64) {
+	if safePos <= g.gapEnd {
+		return
+	}
+	n := safePos - g.gapEnd
+	if g.gapStart != g.gapEnd {
+		copy(g.file.Content[g.gapStart:], g.file.Content[g.gapEnd:safePos])
+	}
+	g.gapStart += n
+	g.gapEnd = safePos
+	g.file.GapStart, g.file.GapEnd = g.gapStart, g.gapEnd
+}
+
+// splice substitui o trecho [startOff, endOff) (com startOff >= gapEnd) por code,
+// usando o espaço livre do gap sem reescrever o restante do arquivo.
+func (g *gapBuf) splice(startOff, endOff uint64, code string) int64 {
+	oldGapEnd := g.gapEnd
+	prefixLen := startOff - oldGapEnd
+	needed := prefixLen + uint64(len(code))
+
+	if endOff >= needed && endOff-needed >= g.gapStart {
+		newGapEnd := endOff - needed
+		if prefixLen > 0 && newGapEnd != oldGapEnd {
+			copy(g.file.Content[newGapEnd:], g.file.Content[oldGapEnd:startOff])
+		}
+		if len(code) > 0 {
+			copy(g.file.Content[newGapEnd+prefixLen:], code)
+		}
+		g.gapEnd = newGapEnd
+		g.file.GapEnd = newGapEnd
+		return int64(newGapEnd) - int64(oldGapEnd)
+	}
+
+	newGap := max(needed*2, uint64(4096))
+	remLen := g.file.Length - endOff
+	newBuf := make([]byte, g.gapStart+newGap+needed+remLen)
+	copy(newBuf, g.file.Content[:g.gapStart])
+	newGapEnd := g.gapStart + newGap
+	if prefixLen > 0 {
+		copy(newBuf[newGapEnd:], g.file.Content[oldGapEnd:startOff])
+	}
+	if len(code) > 0 {
+		copy(newBuf[newGapEnd+prefixLen:], code)
+	}
+	if remLen > 0 {
+		copy(newBuf[newGapEnd+needed:], g.file.Content[endOff:g.file.Length])
+	}
+	g.file.Content = newBuf
+	g.file.Length = uint64(len(newBuf))
+	g.gapEnd = newGapEnd
+	g.file.GapEnd = newGapEnd
+	return int64(newGapEnd) - int64(oldGapEnd)
+}
+
+func mergeCodeStrings(code string) string {
+	if strings.Count(code, `"`) <= 2 && strings.Count(code, `'`) <= 2 {
+		return code
+	}
+	tmp := CarlaFile{
+		Length:  uint64(len(code)),
+		Content: []byte(code),
+	}
+	mergeStrings(&tmp, Token{})
+	if len(tmp.Slice) == 0 {
+		return code
+	}
+	return string(ReplaceAll(tmp.Content, tmp.Slice))
+}
+
+// mergeAdjacentString tenta juntar first com strings vizinhas logo adiante em file.
+func mergeAdjacentString(file *CarlaFile, first Token) bool {
+	q := quoteOf(first)
+	if q == 0 {
+		return false
+	}
+
+	var body strings.Builder
+	body.WriteString(trimQuotes(first.Lex))
+	last, merged := first, false
 
 	for {
-		data := file.Next()
-		if data.Kind == KEOF {
-			return
+		a := file.Next()
+		if quoteOf(a) == q {
+			body.WriteString(trimQuotes(a.Lex))
+			last, merged = a, true
+			continue
 		}
-
-		// de que arquivo é o código (a passada sempre começa do início)
-		curFile = files[len(files)-1]
-		switch data.Lex {
-		case "@pushfile":
-			if n := peek(file); n.Kind == KString {
-				files = append(files, trimQuotes(n.Lex))
+		if a.Lex == `\` {
+			b := file.Next()
+			if quoteOf(b) == q {
+				body.WriteString(`\n`)
+				body.WriteString(trimQuotes(b.Lex))
+				last, merged = b, true
+				continue
 			}
-		case "@popfile":
-			if len(files) > 1 {
-				files = files[:len(files)-1]
-			}
+			file.Back(b)
 		}
-
-		curNS = ns.current()
-		ns.feed(data)
-
-		if isEscape(file, data) {
-			// `\@diretiva`: tira a barra e não interpreta a diretiva agora.
-			// Quem a lê é a próxima passada, já sem a barra.
-			replace(file, data, span(data, 1), "")
-			return
-		}
-
-		if isPaste(file, data) {
-			PPaste(file, data, prev)
-			return
-		}
-
-		member := isMember(file, prev, prev2)
-
-		if member || len(Matches[data.Lex]) == 0 || !tryMatches(file, data) {
-			switch data.Kind {
-			case KConst:
-				PConst(file, data, false)
-			case KStart:
-				PStart(file, data)
-			case KUncert:
-				PUncert(file, data)
-			case KNullptr:
-				PNullptr(file, data)
-			case KDettach:
-				PDettach(file, data, false)
-			case KIdentifier:
-				dispatchIdentifier(file, data, prev, member)
-			}
-		}
-
-		prev2, prev = prev, data
-
-		if len(file.Slice) > 0 {
-			return
-		}
+		file.Back(a)
+		break
 	}
+
+	if merged {
+		bump("string concat")
+		replaceKeep(file, first, span(last, len(last.Lex)), string(q)+body.String()+string(q))
+	}
+	return merged
 }
 
 // quoteOf devolve o caractere de aspas de um literal de string (ou 0 se t não for um).
@@ -4003,11 +4145,8 @@ func quoteOf(t Token) byte {
 // Vale para qualquer string do código (argumentos de @import/@embed, itens de
 // @for/@zip, @assert, etc.), com qualquer espaço ou quebra de linha no meio.
 // Só junta strings com as mesmas aspas. Os `@pushfile "path"` internos não são
-// tocados. Como a junção não depende de macros nem de estado, todas entram
-// numa passada só.
-func mergeStrings(file *CarlaFile) {
-	var prev Token
-
+// tocados.
+func mergeStrings(file *CarlaFile, prev Token) {
 	for {
 		first := file.Next()
 		if first.Kind == KEOF {
@@ -4059,31 +4198,135 @@ func mergeStrings(file *CarlaFile) {
 	}
 }
 
+// ResolveFile resolve macros, diretivas e concatenação de strings em passada
+// única usando um gap buffer: cada expansão é inserida localmente no ponto do
+// cursor e resolvida imediatamente antes de avançar para o resto do arquivo.
 func ResolveFile(file *CarlaFile) []byte {
-	reset := func() {
-		file.Position, file.Line = 0, 0
-		file.back = nil // tokens devolvidos na passada anterior ficaram velhos
-		file.Length = uint64(len(file.Content))
-	}
-
-	for {
-		// 1) junta as strings vizinhas; só quando não resta nenhuma é que as
-		//    diretivas rodam (assim elas já leem a string inteira)
-		reset()
-		mergeStrings(file)
-
-		// 2) diretivas
-		if len(file.Slice) == 0 {
-			reset()
-			Runner(file)
-		}
-
-		if len(file.Slice) == 0 {
-			return file.Content
-		}
-
+	mergeStrings(file, Token{})
+	if len(file.Slice) > 0 {
 		file.Content = ReplaceAll(file.Content, file.Slice)
 		file.Slice = nil
+	}
+
+	file.Position, file.Line = 0, 0
+	file.Length = uint64(len(file.Content))
+	file.GapStart, file.GapEnd = 0, 0
+	file.back = nil
+
+	gb := gapBuf{file: file}
+	var (
+		ns          nsTracker
+		files       = &pathNode{path: resolveBase}
+		prev, prev2 Token
+		prevSnap    = scanState{pos: 0, line: 0, files: files}
+		inRun       bool
+		runSnap     scanState
+	)
+
+	for {
+		pos, line := file.Position, file.Line
+		if n := len(file.back); n > 0 {
+			top := file.back[n-1]
+			pos, line = top.Offset, top.Line
+		}
+		cur := scanState{
+			pos: pos, line: line,
+			ns: ns, files: files, prev: prev, prev2: prev2,
+		}
+
+		safePos := prevSnap.pos
+		if inRun {
+			safePos = runSnap.pos
+		}
+		gb.commit(safePos)
+
+		data := file.Next()
+		if data.Kind == KEOF {
+			gb.commit(file.Length)
+			return file.Content[:gb.gapStart]
+		}
+
+		curFile = files.path
+		switch data.Lex {
+		case "@pushfile":
+			if n := peek(file); n.Kind == KString {
+				files = &pathNode{path: trimQuotes(n.Lex), parent: files}
+			}
+		case "@popfile":
+			if files.parent != nil {
+				files = files.parent
+			}
+		}
+
+		curNS = ns.current()
+		ns.feed(data)
+
+		isEsc := isEscape(file, data)
+		isPst := !isEsc && isPaste(file, data)
+
+		switch {
+		case isEsc:
+			replace(file, data, span(data, 1), "")
+		case isPst:
+			PPaste(file, data, prev)
+		default:
+			member := isMember(file, prev, prev2)
+			if member || len(Matches[data.Lex]) == 0 || !tryMatches(file, data) {
+				switch data.Kind {
+				case KConst:
+					PConst(file, data, false)
+				case KStart:
+					PStart(file, data)
+				case KUncert:
+					PUncert(file, data)
+				case KNullptr:
+					PNullptr(file, data)
+				case KDettach:
+					PDettach(file, data, false)
+				case KIdentifier:
+					dispatchIdentifier(file, data, prev, member)
+				}
+			}
+			if len(file.Slice) == 0 && quoteOf(data) != 0 && prev.Lex != "@pushfile" {
+				mergeAdjacentString(file, data)
+			}
+		}
+
+		if len(file.Slice) > 0 {
+			snap := cur
+			if inRun {
+				snap = runSnap
+			} else if isEsc || isPst {
+				snap = prevSnap
+			}
+
+			for i := len(file.Slice) - 1; i >= 0; i-- {
+				r := file.Slice[i]
+				code := mergeCodeStrings(r.Code)
+				shift := gb.splice(r.Start.Offset, r.End.Offset, code)
+				snap.pos = uint64(int64(snap.pos) + shift)
+			}
+			file.Slice = nil
+
+			file.Position, file.Line = snap.pos, snap.line
+			file.back = nil
+			ns, files = snap.ns, snap.files
+			prev, prev2 = snap.prev, snap.prev2
+			prevSnap = snap
+			inRun = false
+			continue
+		}
+
+		if (quoteOf(data) != 0 && prev.Lex != "@pushfile") || (data.Lex == `\` && inRun) {
+			if !inRun {
+				inRun, runSnap = true, cur
+			}
+		} else {
+			inRun = false
+		}
+
+		prevSnap = cur
+		prev2, prev = prev, data
 	}
 }
 
@@ -4099,7 +4342,7 @@ func Parser(info *Info) []byte {
 	nsLibs = map[string]*Exports{}
 	ourExports, curNS = newExports(""), nil
 	libCache = map[string]*Exports{}
-	alreadyDidImport = nil
+	alreadyDidImport = map[string]bool{}
 	usedIDs = map[string]bool{}
 	expansions = 0
 	fnLibs = map[string]*FnLib{}
