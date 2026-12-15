@@ -1,10 +1,10 @@
 package main
 
 import (
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +19,11 @@ const (
 	// Trava contra @define/@match/@for recursivos (cada expansão reinicia a varredura).
 	maxExpansions = 100000
 	maxLoopSize   = 1 << 20
+
+	// decLine é gerado logo depois de `namespace abc {`, para o Carla descontar
+	// a linha que o cabeçalho do namespace acrescentou. Para o Norn é texto
+	// comum: ele só o escreve, nunca o interpreta.
+	decLine = "@dec line"
 )
 
 // Tipos de CarlaFile.Position e CarlaFile.Line (ajuste se forem outros).
@@ -27,28 +32,23 @@ type (
 	lineT = uint64
 )
 
-// Exports guarda o que um arquivo marcou com `our`: é o que sobrevive ao pop
-// e fica acessível, pelo namespace, para quem importa a lib.
-// Sub guarda os namespaces de `extend lib.a.b { our ... }`.
+// Exports guarda o que um arquivo marcou com `our` (consts e @defines do Norn).
+// Como o Norn não tem namespaces, o que é exportado entra solto no escopo de
+// quem importa o arquivo.
 type Exports struct {
-	Name    string // nome da lib (vazio no arquivo principal)
-	ID      string // identificador interno do namespace (uuid de 64 bits em hex)
-	Path    string // caminho do arquivo da lib
 	Defines map[string]string
 	Macros  map[string]*Macro
-	Consts  map[string]bool   // `our const` que continuam como declaração real (expressão, tipo...)
-	All     map[string]string // todos os consts do escopo da lib (our ou não), preenchido ao fim da resolução
-	Sub     map[string]*Exports
 }
 
-func newExports(name string) *Exports {
-	return &Exports{
-		Name:    name,
-		Defines: map[string]string{},
-		Macros:  map[string]*Macro{},
-		Consts:  map[string]bool{},
-		Sub:     map[string]*Exports{},
-	}
+func newExports() *Exports {
+	return &Exports{Defines: map[string]string{}, Macros: map[string]*Macro{}}
+}
+
+// libEntry é uma lib importada com `const nome := @import(...)`.
+type libEntry struct {
+	name    string          // o namespace (Carla) gerado: "n" + hash128 do caminho, em hexa
+	exp     *Exports        // o que ela exportou com `our`
+	aliases map[string]bool // os nomes dados pelo usuário, cada um criado com set_symbol!
 }
 
 var (
@@ -58,32 +58,16 @@ var (
 	Defines    = map[string]string{}
 	Macros     = map[string]*Macro{}
 	Matches    = map[string][]*MatchRule{} // regras de @match, por token âncora
-	nsLibs     = map[string]*Exports{}     // libs importadas neste escopo, por uuid
-	ourExports = newExports("")            // destino dos `our` neste escopo
-	curNS      []string                    // namespace do `extend` em que o Runner está
+	ourExports = newExports()              // destino dos `our` neste escopo
 
 	// Estado global da compilação.
-	alreadyDidImport = map[string]bool{}    // arquivos já importados (set: busca O(1))
-	libCache         = map[string]*Exports{} // libs já resolvidas, por caminho
-	usedIDs          = map[string]bool{}
+	alreadyDidImport = map[string]bool{}      // arquivos já importados com ..@import
+	libCache         = map[string]*libEntry{} // libs importadas com namespace, por caminho
 	expansions       int
-
-	// Quem importou quem (por caminho): importer -> imported. Vale para
-	// `..@import` e para `const x := @import`, e é preenchido na hora do import.
-	// Serve para o import não vazar: um símbolo só é visível para quem importou
-	// o arquivo diretamente.
-	fnImports = map[string]map[string]bool{}
-	libByID   = map[string]*Exports{} // libs com namespace, pelo id interno
-	// `our ..@import("x")`: o que o arquivo reexporta para quem o importa
-	fnReexports = map[string]map[string]bool{}
-	typeOwners  = map[string][]string{} // nome de tipo -> caminhos que o declaram
-	curFile     string                  // arquivo (pelos @pushfile/@popfile) em que o Runner está
-	// arquivo base da resolução em andamento (o Runner começa nele a cada passada)
-	resolveBase string
 
 	pragmaAlways = regexp.MustCompile(`^@pragma\s+always$`)
 	outsideDown  = regexp.MustCompile(`^@outside\s+down(\s|\{|;|$)`)
-	outsideUp = regexp.MustCompile(`^@outside(\s|\{|;|$)`)
+	outsideUp    = regexp.MustCompile(`^@outside(\s|\{|;|$)`)
 
 	// Tokens depois dos quais um identificador nunca é trocado por um define/macro.
 	noDefineAfter = []string{"using", "ns_using", "const", "."}
@@ -92,14 +76,11 @@ var (
 	errImport      = parenErr("import")
 	errUncert      = parenErr("uncert")
 	errConstName   = errors.New("A const need an identifier.")
-	errNamespaceID = errors.New("@import namespace needs an identifier after '.'")
-	errConstMember = errors.New("A const value needs an identifier after '.'")
+	errImportPath  = errors.New("const x := @import(\"lib\"); doesn't take a path after the ')': sub-namespaces are Carla's job, use x.a.b in the code")
 	errDefineName  = errors.New("@define needs an identifier as its name.")
 	errMatch       = errors.New("@match needs two blocks: @match { pattern } { template }")
 	errEmbed       = errors.New(`@embed is a builtin that needs a path in parentheses: @embed("./file")`)
 	errAssert      = errors.New("@assert needs a condition: @assert COND \"message\";")
-	errExport      = errors.New("@export needs one of: @export *  |  @export { a, b, c }  |  @export * except { a, b, c }")
-
 	errDefineValue = errors.New("@define NAME value; only accepts a literal (string, number, bool, nil) or a Norn value starting with '@'. Use @define NAME { ... } for arbitrary code.")
 	errRedefName   = errors.New("@redef needs an identifier as its name.")
 	errUndefName   = errors.New("@undef needs an identifier as its name.")
@@ -180,24 +161,6 @@ func parenString(file *CarlaFile, err error) Token {
 func bump(what string) {
 	if expansions++; expansions > maxExpansions {
 		fatalf("%s: expansion limit (%d) exceeded, is something recursive?", what, maxExpansions)
-	}
-}
-
-// newNamespaceID gera o nome do tipo de um namespace: 64 bits aleatórios em
-// hexadecimal. O "_" na frente existe só porque um identificador não pode
-// começar com dígito.
-func newNamespaceID() string {
-	for {
-		var b [8]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			fatalf("can't generate a namespace id: %v", err)
-		}
-
-		id := "_" + hex.EncodeToString(b[:])
-		if !usedIDs[id] {
-			usedIDs[id] = true
-			return id
-		}
 	}
 }
 
@@ -796,42 +759,24 @@ prefix:
 
 // ---------------------------------------------------------------- escopo
 
-// resolveScoped resolve text com Defines/Macros/libs próprios e restaura os
-// anteriores no fim (o pop). O que for marcado com `our` vai para mod.
-// Dentro da lib, o nome dela vale o uuid (`extend lib.a { ... }` e `lib.x`).
-func resolveScoped(path, text string, mod *Exports) []byte {
-	savedDefines, savedMacros, savedMatches := Defines, Macros, Matches
-	savedLibs, savedOur, savedNS := nsLibs, ourExports, curNS
-	savedBase := resolveBase
+// resolveScoped resolve text com Defines/Macros/@match próprios e restaura os
+// anteriores no fim (o pop). O que for marcado com `our` vai para exp.
+func resolveScoped(path, text string, exp *Exports) []byte {
+	savedDefines, savedMacros, savedMatches, savedOur := Defines, Macros, Matches, ourExports
 
-	resolveBase = path
 	Defines = map[string]string{}
 	Macros = map[string]*Macro{}
 	Matches = map[string][]*MatchRule{}
-	nsLibs = map[string]*Exports{}
-	ourExports, curNS = mod, nil
-
-	if mod.ID != "" {
-		if mod.Name != "" {
-			Defines[mod.Name] = mod.ID
-		}
-		nsLibs[mod.ID] = mod
-	}
+	ourExports = exp
 
 	defer func() {
-		Defines, Macros, Matches = savedDefines, savedMacros, savedMatches
-		nsLibs, ourExports, curNS = savedLibs, savedOur, savedNS
-		resolveBase = savedBase
+		Defines, Macros, Matches, ourExports = savedDefines, savedMacros, savedMatches, savedOur
 	}()
 
 	file := NewCarlaFile(path)
 	file.Content = []byte(text)
 
-	resolved := ResolveFile(&file)
-	mod.All = Defines // todos os consts da lib: `ns.CONST` vale mesmo sem `our`
-
-	// ainda dentro do escopo (nsLibs da lib): o passo final precisa dele
-	return finalizeFunctions(resolved, path, false)
+	return ResolveFile(&file)
 }
 
 // DefineConst registra uma const em Defines; com our, também a exporta.
@@ -843,74 +788,28 @@ func DefineConst(name, target string, our bool) {
 
 	Defines[name] = target
 	if our {
-		ourScope().Defines[name] = target
+		ourExports.Defines[name] = target
 	}
 }
 
-// ourScope devolve onde um `our` feito agora deve ser exportado: a raiz da lib
-// ou, dentro de `extend lib.a.b { ... }`, o namespace a.b (o nome da própria
-// lib, ou o uuid dela, no começo do caminho é ignorado).
-func ourScope() *Exports {
-	e, path := ourExports, curNS
-	if len(path) > 0 && (path[0] == e.Name || (e.ID != "" && path[0] == e.ID)) {
-		path = path[1:]
-	}
-
-	for _, name := range path {
-		if e.Sub[name] == nil {
-			e.Sub[name] = newExports("")
+// mergeExports põe no escopo atual o que uma lib exportou com `our`. Com our
+// (`our const x := @import(...)`), repassa tudo também para quem importar este arquivo.
+func mergeExports(exp *Exports, lib string, our bool) {
+	for name, v := range exp.Defines {
+		if cur, ok := Defines[name]; ok && cur != v {
+			fatalf("const '%s' exported by '%s' conflicts with a const of the same name", name, lib)
 		}
-		e = e.Sub[name]
+		DefineConst(name, v, our)
 	}
-	return e
-}
 
-// extendFrame é um nó de uma pilha encadeada imutável: copiar o nsTracker é
-// O(1) e os snapshots do Runner nunca enxergam mudanças posteriores.
-type extendFrame struct {
-	path   []string
-	depth  int
-	parent *extendFrame
-}
-
-// nsTracker acompanha, token a token, em qual bloco `extend a.b { ... }` o Runner está.
-// É um valor barato de copiar (ver scanState).
-type nsTracker struct {
-	depth   int
-	frames  *extendFrame
-	path    []string
-	pending bool // viu `extend` e ainda está lendo o caminho
-}
-
-func (t *nsTracker) current() []string {
-	if t.frames != nil {
-		return t.frames.path
-	}
-	return nil
-}
-
-func (t *nsTracker) feed(tok Token) {
-	switch {
-	case tok.Lex == "extend":
-		t.pending, t.path = true, nil
-	case t.pending && tok.Lex == ".":
-	case t.pending && tok.Kind == KIdentifier:
-		// capacidade fixada: o append sempre copia, então snapshots antigos
-		// que compartilham o array nunca são sobrescritos
-		t.path = append(t.path[:len(t.path):len(t.path)], tok.Lex)
-	case tok.Lex == "{":
-		t.depth++
-		if t.pending {
-			t.frames = &extendFrame{path: t.path, depth: t.depth, parent: t.frames}
+	for name, m := range exp.Macros {
+		if cur, ok := Macros[name]; ok && cur != m {
+			fatalf("@define '%s' exported by '%s' conflicts with a @define of the same name", name, lib)
 		}
-		t.pending = false
-	case tok.Lex == "}":
-		if t.frames != nil && t.frames.depth == t.depth {
-			t.frames = t.frames.parent
+		Macros[name] = m
+		if our {
+			ourExports.Macros[name] = m
 		}
-		t.depth--
-	default:
-		t.pending = false
 	}
 }
 
@@ -1142,86 +1041,118 @@ func pushFile(path string) string { return "@pushfile \"" + path + "\"\n" }
 const popFile = "@popfile\n"
 
 // importUnit gera o código de uma lib importada com namespace. O arquivo é
-// resolvido em escopo próprio (o que não for `our` morre ali) e entra inline,
-// sem wrapper: as funções mantêm o nome (`ns.soma` vira `soma`, ver
-// finalizeFunctions) e só podem ser usadas pelo namespace.
+// resolvido em escopo próprio (as macros dele não vazam, só o que for `our`)
+// e entra embrulhado em um namespace do Carla:
 //
 //	@pushfile "path"
 //	<@outside>
+//	namespace nHEXA {
+//	@dec line
 //	<resto>
+//	}
 //	<@outside down>
 //	@popfile
-func importUnit(path string, mod *Exports) string {
-	resolved := resolveScoped(path, GetFileContent(path, true), mod)
-	scopedLibs[path] = true // o que está dentro já foi conferido no escopo da lib
-
+//
+// (nHEXA é nsName(path), nunca o nome que o usuário escolheu.)
+//
+// Visibilidade, `abc.f`, tipos etc. ficam inteiramente com o Carla.
+func importUnit(path, namespace string, exp *Exports) string {
+	resolved := resolveScoped(path, GetFileContent(path, true), exp)
 	up, outside, inside := ExtractNamespaceBlocks(string(resolved))
 
-	return " " + pushFile(path) + up + inside + outside + popFile
+	var b strings.Builder
+	b.WriteString(" ")
+	b.WriteString(pushFile(path))
+	b.WriteString(up)
+	b.WriteString("namespace " + namespace + " {\n")
+	b.WriteString(decLine + "\n")
+	b.WriteString(inside)
+	if !strings.HasSuffix(inside, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("}\n")
+	b.WriteString(outside)
+	b.WriteString(popFile)
+	return b.String()
 }
 
-// ConstImportNamespace trata `const ns := @import("lib").a.b;`.
-// A lib ganha um id interno (64 bits, hex) e o único define gerado é
-// ns -> id(.a.b). O que for `our` fica em libCache e passa a ser acessível como
-// ns.nome; as funções que ela exporta, como ns.funcao (ver finalizeFunctions).
-// Quantos namespaces forem, o arquivo entra uma vez só.
-func ConstImportNamespace(file *CarlaFile, namespace, str string, fields []string, _const, semi Token, our bool) {
-	filePath := ValidatePath(trimQuotes(str))
-	lib := libName(filePath)
+// nsName devolve o nome do namespace gerado para a lib em path: "n" + hash de
+// 128 bits (FNV-1a) do caminho absoluto, em hexadecimal. Como só depende do
+// arquivo, importá-lo com nomes diferentes sempre dá o mesmo namespace, então
+// ele nunca é gerado duas vezes.
+func nsName(path string) string {
+	h := fnv.New128a()
+	h.Write([]byte(path))
+	return "n" + hex.EncodeToString(h.Sum(nil))
+}
 
-	recordImport(curFile, filePath) // antes de resolver: o Runner da lib muda curFile
+func setSymbol(alias, namespace string) string {
+	return "set_symbol! " + alias + " = " + namespace + ";"
+}
 
-	if namespace == lib {
-		fatalf("const '%s' can't have the same name as the imported lib '%s'", namespace, lib)
+// ConstImportNamespace trata `const abc := @import("lib");`. A lib é gerada uma
+// única vez, dentro de `namespace nHEXA { ... }` (ver importUnit/nsName), e o
+// nome `abc` é só um alias para ela, criado com set_symbol!:
+//
+//	@pushfile "path"
+//	namespace nHEXA { ... }
+//	@popfile
+//	set_symbol! abc = nHEXA;
+//
+// O Norn não cria nenhum define para `abc`: o nome é do Carla. Importar o mesmo
+// arquivo de novo não gera outro namespace: gera só o set_symbol! do alias novo
+// (ou nada, se o alias já existe). O mesmo alias para outro arquivo é erro.
+func ConstImportNamespace(file *CarlaFile, alias, str string, _const, semi Token, our bool) {
+	path := ValidatePath(trimQuotes(str))
+
+	if _, isConst := Defines[alias]; isConst || Macros[alias] != nil {
+		fatalf("namespace '%s' has the same name as a const or @define: Norn would replace it", alias)
 	}
 
-	code := ""
-	mod := libCache[filePath]
+	// O alias não pode já pertencer a outra lib.
+	for p, l := range libCache {
+		if p != path && l.aliases[alias] {
+			fatalf("'%s' is already used by the import of '%s'", alias, libName(p))
+		}
+	}
 
-	if mod == nil {
-		if alreadyDidImport[filePath] {
-			fatalf("'%s' was already imported without a namespace, it can't also be imported as '%s'", lib, namespace)
+	lib := libCache[path]
+
+	if lib == nil {
+		if alreadyDidImport[path] {
+			fatalf("'%s' was already imported without a namespace, it can't also be imported as '%s'", libName(path), alias)
 		}
 
-		mod = newExports(lib)
-		mod.ID = newNamespaceID()
-		mod.Path = filePath
-		libByID[mod.ID] = mod
-		libCache[filePath] = mod // antes de resolver, para imports circulares não entrarem em loop
+		lib = &libEntry{name: nsName(path), exp: newExports(), aliases: map[string]bool{alias: true}}
+		libCache[path] = lib // antes de resolver, para imports circulares não entrarem em loop
 
-		code = importUnit(filePath, mod)
+		code := importUnit(path, lib.name, lib.exp)
+		mergeExports(lib.exp, libName(path), our)
+		replace(file, _const, span(semi, 1), code+setSymbol(alias, lib.name))
+		return
 	}
 
-	nsLibs[mod.ID] = mod
+	mergeExports(lib.exp, libName(path), our)
 
-	// Vários namespaces podem apontar para o mesmo arquivo (o código entra uma
-	// vez só): todos eles ficam registrados, para a mensagem de erro.
-	fl := getFnLib(filePath)
-	fl.Namespaced = true
-	if !slices.Contains(fl.Aliases, namespace) {
-		fl.Aliases = append(fl.Aliases, namespace)
+	if lib.aliases[alias] {
+		// mesmo arquivo, mesmo alias: não gera nada de novo
+		replaceKeep(file, _const, span(semi, 1), "")
+		return
 	}
 
-	target := mod.ID
-	if len(fields) > 0 {
-		target += "." + strings.Join(fields, ".")
-	}
-	DefineConst(namespace, target, our)
-
-	replace(file, _const, span(semi, 1), code)
+	// Já foi gerada: só pede ao Carla um alias para o namespace existente.
+	lib.aliases[alias] = true
+	replaceKeep(file, _const, span(semi, 1), setSymbol(alias, lib.name))
 }
 
 // DettachImport trata `..@import("lib");`: o arquivo entra inline, no escopo
 // de quem importa. @outside/@outside down continuam valendo (a parte "up" vem
-// antes, a "down" depois), mas `using`/`extend` ficam onde estavam.
-func DettachImport(file *CarlaFile, str string, dettach, semi Token, our bool) {
+// antes, a "down" depois).
+func DettachImport(file *CarlaFile, str string, dettach, semi Token) {
 	path := ValidatePath(trimQuotes(str))
 
-	// registrado mesmo se o arquivo já entrou antes (content == ""): quem
-	// importa explicitamente passa a enxergar os símbolos dele
-	recordImport(curFile, path)
-	if our {
-		recordReexport(curFile, path)
+	if libCache[path] != nil {
+		fatalf("'%s' was already imported with a namespace, it can't also be imported with ..@import", libName(path))
 	}
 
 	code := ""
@@ -1238,29 +1169,24 @@ func DettachImport(file *CarlaFile, str string, dettach, semi Token, our bool) {
 func ConstImport(file *CarlaFile, name, _const Token, our bool) {
 	str := parenString(file, errImport)
 
-	var path []string
-	next := file.Next()
-	for ; next.Lex == "."; next = file.Next() {
-		path = append(path, AssertExpect(file, errNamespaceID, KIdentifier).Lex)
+	if next := peek(file); next.Lex == "." {
+		DefaultOutputs.Fatal(errImportPath)
 	}
-	file.Back(next)
 
 	semi := AssertExpect(file, errSemi, KSemi)
-	ConstImportNamespace(file, name.Lex, str.Lex, path, _const, semi, our)
+	ConstImportNamespace(file, name.Lex, str.Lex, _const, semi, our)
 }
 
-// exportPlainConst trata um `our const` que não vira define: a declaração
-// continua no código (o `our` some) e o nome fica exportado, para que
-// `ns.NOME` vire `NOME`, como nas funções.
-func exportPlainConst(file *CarlaFile, our, name Token) {
-	ourScope().Consts[name.Lex] = true
+// stripOur tira o `our` de uma declaração que continua no código
+// (`our const X: int = 5;` vira `const X: int = 5;`).
+func stripOur(file *CarlaFile, our Token) {
 	replace(file, our, span(our, len(our.Lex)), "")
 }
 
 // ConstExpr trata `const x := <expressão>;`: a expressão inteira, até o ';',
 // vira o valor de x e é colada onde x for usado (como um @define). Nomes que
 // já são const são trocados na hora, para o valor continuar válido fora do
-// escopo da lib (`our const b := a.x;` exporta o valor final de a).
+// escopo da lib.
 func ConstExpr(file *CarlaFile, name, _const Token, our bool) {
 	body, semi := readUntilSemi(file)
 	if len(body) == 0 {
@@ -1294,7 +1220,7 @@ func PConst(file *CarlaFile, data Token, our bool) {
 	if AssertExpect(file, nil, KGenericSign, KSign).Kind != KGenericSign {
 		// `const X: int = 5;` (com tipo): continua sendo uma declaração real
 		if our {
-			exportPlainConst(file, data, name)
+			stripOur(file, data)
 		}
 		return
 	}
@@ -1483,11 +1409,7 @@ func readDefine(file *CarlaFile, name Token) (*Macro, Token) {
 //
 // Overload: um @define de função pode ser repetido com parâmetros diferentes
 // (quantidade ou tipos), e a chamada usa o primeiro que casar, na ordem da
-// declaração (os variádicos ficam por último):
-//
-//	@define log(msg: string)               { print(msg); }
-//	@define log(msg: string, level: int)   { print(level, msg); }
-//	@define log(first: identifier, r: []expr) { ... }
+// declaração (os variádicos ficam por último).
 //
 // @redef troca o overload de mesma assinatura; @undef remove todos.
 func PDefine(file *CarlaFile, start Token, our bool) {
@@ -1500,7 +1422,7 @@ func PDefine(file *CarlaFile, start Token, our bool) {
 	case !exists:
 		Macros[m.Name] = m
 		if our {
-			ourScope().Macros[m.Name] = m
+			ourExports.Macros[m.Name] = m
 		}
 
 	case !prev.Func || !m.Func:
@@ -1513,7 +1435,7 @@ func PDefine(file *CarlaFile, start Token, our bool) {
 		Macros[m.Name] = addOverload(prev, m)
 
 		if our {
-			exported := ourScope().Macros
+			exported := ourExports.Macros
 			if cur := exported[m.Name]; cur != nil && cur.Func {
 				exported[m.Name] = addOverload(cur, m)
 			} else {
@@ -1550,7 +1472,7 @@ func PRedef(file *CarlaFile, start Token, our bool) {
 	}
 	Macros[m.Name] = merged
 
-	if exported := ourScope().Macros; our || exported[m.Name] != nil {
+	if exported := ourExports.Macros; our || exported[m.Name] != nil {
 		exported[m.Name] = merged
 	}
 
@@ -1565,7 +1487,7 @@ func PUndef(file *CarlaFile, start Token) {
 
 	if _, ok := Macros[name.Lex]; ok {
 		delete(Macros, name.Lex)
-		delete(ourScope().Macros, name.Lex)
+		delete(ourExports.Macros, name.Lex)
 	} else if _, isConst := Defines[name.Lex]; isConst {
 		fatalf("@undef %s: it is a const, only @define can be removed", name.Lex)
 	}
@@ -1615,9 +1537,8 @@ func parseParams(file *CarlaFile, macro string) []Param {
 	return params
 }
 
-// expandMacro tenta expandir m. start é onde a troca começa (o próprio nome, ou
-// o namespace em `ns.NOME`). Devolve false (sem mexer em nada) se m é de função
-// e o nome não vem seguido de '(' — igual ao C.
+// expandMacro tenta expandir m. start é onde a troca começa. Devolve false
+// (sem mexer em nada) se m é de função e o nome não vem seguido de '(' — igual ao C.
 func expandMacro(file *CarlaFile, m *Macro, start, name Token) bool {
 	if !m.Func {
 		bump("@define " + m.Name)
@@ -2053,9 +1974,7 @@ func readCond(file *CarlaFile, what string) ([]Token, Token) {
 // comparações `NOME eq valor` (eq ne lt le gt ge; inteiros comparam como
 // número, o resto como texto, aspas incluídas), `not`, `and`, `or` e `( )`.
 // Um operando pode ser literal, `@valor` ou outro nome (vale o valor dele).
-// Só o ramo escolhido sobrevive e é reescaneado: @define dentro de ramo
-// descartado nunca é registrado, e condições depois do ramo escolhido não
-// são avaliadas.
+// Só o ramo escolhido sobrevive e é reescaneado.
 func PIf(file *CarlaFile, start Token) {
 	var chosen []Token
 	taken := false
@@ -2130,10 +2049,6 @@ func runLoop(file *CarlaFile, what string, start, end Token, sep string, body []
 //	@for |k, v| in (|a, 1|, |b, 2|) { $k = $v; }
 //	@define files { (second, third) }
 //	@for f in $files { ... }                  ($ força a expansão do @define)
-//
-// O corpo usa `$nome`. `$_index` é o índice da volta. Sem `sep`, as voltas
-// ficam separadas por espaço (em uma linha só, para não deslocar as linhas). O resultado é reescaneado, então vale gerar @define,
-// @for e usos de macros.
 func PFor(file *CarlaFile, start Token) {
 	vars := forVars(file)
 
@@ -2181,11 +2096,6 @@ func zipVars(file *CarlaFile) []string {
 // PZip itera várias listas ao mesmo tempo, como um @for:
 //
 //	@zip a, b in (1, 2, 3), (x, y, z) sep ", " { $a: $b }     ->  1: x, 2: y, 3: z
-//	@zip i, n in range(3), (aa, bb, cc) { int $n = $i; }
-//
-// Cada lista aceita a mesma sintaxe do @for (range(...), (a, b, c), a..b, a..=b),
-// uma por nome, e todas precisam ter o mesmo tamanho. Um item tupla pode ser
-// aberto com `$a::0`, e `$_index` é o índice da volta.
 func PZip(file *CarlaFile, start Token) {
 	vars := zipVars(file)
 
@@ -2385,12 +2295,7 @@ func forItems(file *CarlaFile) []Val {
 }
 
 // forItemsSrc lê a lista de um @for/@zip: range(...), (a, b, c), a..b, a..=b
-// ou `$nome`, um @define sem parâmetros cujo corpo é uma dessas formas:
-//
-//	@define files { (second, third) }
-//	@for f in $files { ... }
-//
-// O `$` força a expansão: sem ele, `files` seria só um identificador.
+// ou `$nome`, um @define sem parâmetros cujo corpo é uma dessas formas.
 func forItemsSrc(src tokenSrc, depth int) []Val {
 	t := src.next()
 
@@ -2507,32 +2412,8 @@ type Env struct {
 	cur   map[string]map[string]Val
 }
 
-// PMatch trata
-//
-//	@match {
-//	  fn n:$identifier(a..$(b:$identifier : c:$type),*) $(-> r:$type)? B:$block
-//	} {
-//	  $r $n = fn(..$($a::c $a::b)) $B
-//	}
-//
-// Padrão: o primeiro token é a âncora (literal). `nome:$tipo` captura um
-// fragmento (identifier, literal, string, int, token, tt, block, type, expr, any).
-// `rep..$( ... )` captura uma repetição, com separador e quantidade
-// opcionais depois, como no Rust: `),*`  `)+`  `);*`  `)?`. `$( ... )?` é um
-// trecho opcional (os nomes de dentro ficam vazios se ele não aparecer).
-// Modelo: `$nome` põe a captura; `..$( ... )` repete para cada item da
-// repetição referenciada por `$rep::campo`, usando o separador do padrão.
-// `...$( ... )` repete sem separador (as voltas ficam só separadas por
-// espaço), e `#$rep::campo` vira a string do campo. Exemplo, um `use` que
-// importa todos os arquivos:
-//
-//	@match {
-//	  use files..$(f:$identifier),+ ;
-//	} {
-//	  ...$( ..@import("./" #$files::f ".crl"); )
-//	}
-//
-// Sempre que o padrão casa em qualquer lugar do código, ele é trocado pelo modelo.
+// PMatch trata `@match { padrão } { modelo }`. Sempre que o padrão casa em
+// qualquer lugar do código, ele é trocado pelo modelo.
 func PMatch(file *CarlaFile, start Token) {
 	pat, _ := readGroup(file, expectLex(file, "{", errMatch))
 	tmpl, end := readGroup(file, expectLex(file, "{", errMatch))
@@ -2886,9 +2767,9 @@ func renderTemplate(e *emitter, rule *MatchRule, toks []Token, env *Env) {
 
 // ---------------------------------------------------------------- demais builtins
 
-// POur trata `our const ...`, `our @define ...` e `our @redef ...`. Devolve
-// false se o `our` não vem antes disso (nesse caso ele passa intacto, como um
-// identificador comum).
+// POur trata `our const ...`, `our @define ...`, `our @redef ...` e
+// `our ..@import(...)`. Devolve false se o `our` não vem antes disso (nesse
+// caso ele passa intacto, como um identificador comum).
 func POur(file *CarlaFile, our Token) bool {
 	next := peek(file)
 
@@ -2903,17 +2784,18 @@ func POur(file *CarlaFile, our Token) bool {
 		file.Next()
 		PRedef(file, our, true)
 	case next.Kind == KDettach:
+		// o arquivo entra inline no escopo de quem importa: os `our` dele já
+		// passam adiante, então o `our` aqui só some
 		file.Next()
-		PDettach(file, our, true)
+		PDettach(file, our)
 	default:
 		return false
 	}
 	return true
 }
 
-// PDettach trata `..@import("lib");` e `our ..@import("lib");` (nesse caso data
-// é o `our`, que some junto, e quem importar este arquivo também enxerga lib).
-func PDettach(file *CarlaFile, data Token, our bool) {
+// PDettach trata `..@import("lib");` (data é o `..` ou o `our` antes dele).
+func PDettach(file *CarlaFile, data Token) {
 	if escapeAhead(file) {
 		return // `..\@import(...)`: o Runner tira a barra, a próxima passada importa
 	}
@@ -2926,7 +2808,7 @@ func PDettach(file *CarlaFile, data Token, our bool) {
 	str := parenString(file, errImport)
 	semi := AssertExpect(file, errSemi, KSemi)
 
-	DettachImport(file, str.Lex, data, semi, our)
+	DettachImport(file, str.Lex, data, semi)
 }
 
 func PStart(file *CarlaFile, data Token) {
@@ -2938,8 +2820,6 @@ func PNullptr(file *CarlaFile, data Token) {
 }
 
 // PUncert trata `@uncert(<expressão>)` -> `| <expressão>, error |`.
-// A expressão inteira entra (a.b.c, chamadas, outras tuplas...) e, como o
-// resultado é reescaneado, macros dentro dela também são expandidas.
 func PUncert(file *CarlaFile, data Token) {
 	open := AssertExpect(file, errUncert, KLeftParen)
 	toks, closing := readGroup(file, open)
@@ -2951,262 +2831,7 @@ func PUncert(file *CarlaFile, data Token) {
 	replaceKeep(file, data, span(closing, 1), "| "+joinTokens(toks)+", error |")
 }
 
-// PNamespaceMember resolve, para libs importadas, `ns.const`, `ns.a.b.const` e
-// `ns.MACRO(...)` (só o que a lib marcou com `our`). Aqui data é o uuid: o
-// define do namespace já trocou `ns` por ele.
-func PNamespaceMember(file *CarlaFile, data Token) {
-	ns := nsLibs[data.Lex]
-
-	for ns != nil {
-		dot := file.Next()
-		if dot.Lex != "." {
-			file.Back(dot)
-			return
-		}
-
-		name := AssertExpect(file, nil, KIdentifier)
-		if target, found := ns.Defines[name.Lex]; found {
-			// `io.strings` (um `our const strings := @import(...)` da lib io): o
-			// id de `strings` precisa ser conhecido aqui para `io.strings.f` valer
-			if head, _, _ := strings.Cut(target, "."); libByID[head] != nil {
-				nsLibs[head] = libByID[head]
-			}
-			replace(file, data, span(name, len(name.Lex)), target)
-			return
-		}
-		if m, found := ns.Macros[name.Lex]; found {
-			expandMacro(file, m, data, name)
-			return
-		}
-		if ns.Consts[name.Lex] {
-			// o const continua declarado no código (a lib entra inline), então
-			// `ns.X` vira só `X`, como `ns.f` das funções
-			replace(file, data, span(name, len(name.Lex)), name.Lex)
-			return
-		}
-
-		if target, found := ns.All[name.Lex]; found {
-			// const da lib que não foi marcado com `our`: a expressão é colada igual
-			replace(file, data, span(name, len(name.Lex)), target)
-			return
-		}
-
-		ns = ns.Sub[name.Lex] // desce: lib.routines.CRoutineDefault...
-	}
-}
-
-// ---------------------------------------------------------------- funções: @export e namespaces
-
-// Uma função é declarada como `tipo id = fn(tipo a, tipo b) { ... }`. O Norn
-// conhece os ids das funções de cada arquivo e controla quem pode usá-los:
-//
-//   - import com namespace: o id só pode ser usado como `ns.id` (vira `id`), e
-//     só se o arquivo exportou o id. `id` solto, fora do arquivo, é erro;
-//   - import sem namespace (`..@import`): só os ids exportados podem ser
-//     usados fora do arquivo;
-//   - o import não vaza: se `stdio` faz `..@import("strings")`, quem importa
-//     `stdio` não enxerga as funções nem os tipos de `strings` (`string`...).
-//     Precisa importar `strings` também. Para `stdio` repassar `strings` a quem
-//     o importa, use `our ..@import("strings");` (e então `io.f` também vale
-//     para as funções de `strings`);
-//   - dentro do próprio arquivo tudo vale.
-//
-// Quem decide é o passo final (finalizeFunctions), que roda depois de todas as
-// macros terem sido expandidas e por isso enxerga o código real.
-
-var (
-	fnLibs     = map[string]*FnLib{}   // arquivos com funções, por caminho
-	fnOwners   = map[string][]string{} // id de função -> caminhos que o definem
-	scopedLibs = map[string]bool{}     // libs já resolvidas (e conferidas) em escopo próprio
-)
-
-// recordImport anota que o arquivo importer importou imported diretamente.
-func recordImport(importer, imported string) {
-	if importer == "" || importer == imported {
-		return
-	}
-	if fnImports[importer] == nil {
-		fnImports[importer] = map[string]bool{}
-	}
-	fnImports[importer][imported] = true
-}
-
-// recordReexport anota `our ..@import("x")` em importer: quem importar importer
-// também enxerga x.
-func recordReexport(importer, imported string) {
-	if importer == "" || importer == imported {
-		return
-	}
-	if fnReexports[importer] == nil {
-		fnReexports[importer] = map[string]bool{}
-	}
-	fnReexports[importer][imported] = true
-}
-
-// reexports diz se file reexporta lib (direta ou indiretamente, por `our ..@import`).
-func reexports(file, lib string, seen map[string]bool) bool {
-	if seen[file] {
-		return false
-	}
-	seen[file] = true
-
-	for r := range fnReexports[file] {
-		if r == lib || reexports(r, lib, seen) {
-			return true
-		}
-	}
-	return false
-}
-
-// sees diz se o arquivo from enxerga os símbolos de lib: importou lib
-// diretamente, ou importou um arquivo que a reexporta com `our`.
-func sees(from, lib string) bool {
-	for imp := range fnImports[from] {
-		if imp == lib || reexports(imp, lib, map[string]bool{}) {
-			return true
-		}
-	}
-	return false
-}
-
-// findFn acha, em path ou nos arquivos que ele reexporta, a lib que declara a função name.
-func findFn(path, name string, seen map[string]bool) *FnLib {
-	if seen[path] {
-		return nil
-	}
-	seen[path] = true
-
-	if lib := fnLibs[path]; lib != nil && lib.IDs[name] {
-		return lib
-	}
-	for r := range fnReexports[path] {
-		if lib := findFn(r, name, seen); lib != nil {
-			return lib
-		}
-	}
-	return nil
-}
-
-// findType acha, em path ou nos arquivos que ele reexporta, a lib que declara o tipo name.
-func findType(path, name string, seen map[string]bool) *FnLib {
-	if seen[path] {
-		return nil
-	}
-	seen[path] = true
-
-	if lib := fnLibs[path]; lib != nil && lib.Types[name] {
-		return lib
-	}
-	for r := range fnReexports[path] {
-		if lib := findType(r, name, seen); lib != nil {
-			return lib
-		}
-	}
-	return nil
-}
-
-// exportStmt é um @export: `*` (all), `* except { ... }` (all + names) ou `{ ... }` (names).
-type exportStmt struct {
-	all   bool
-	names map[string]bool
-}
-
-// FnLib guarda as funções de um arquivo e o que ele exporta.
-type FnLib struct {
-	Path       string
-	IDs        map[string]bool
-	Types      map[string]bool // tipos declarados no arquivo (nível de cima)
-	Stmts      []exportStmt
-	Namespaced bool     // importada com namespace em algum lugar
-	Aliases    []string // os namespaces, para a mensagem de erro
-	Open       bool     // arquivo principal: nada é restrito
-}
-
-func getFnLib(path string) *FnLib {
-	lib := fnLibs[path]
-	if lib == nil {
-		lib = &FnLib{Path: path, IDs: map[string]bool{}, Types: map[string]bool{}}
-		fnLibs[path] = lib
-	}
-	return lib
-}
-
-// exposed diz se algum @export libera id. Em `all`, names são as exceções.
-func (l *FnLib) exposed(id string) bool {
-	for _, s := range l.Stmts {
-		if s.all != s.names[id] { // all && !exceção, ou lista && listado
-			return true
-		}
-	}
-	return false
-}
-
-// PExport trata
-//
-//	@export *
-//	@export { a, b, c }
-//	@export * except { a, b, c }
-//
-// (o ';' no fim é opcional). Ela vira `@_exported "all|list|except nomes..."`,
-// uma marca inerte que o passo final lê (lá se sabe de qual arquivo é) e remove.
-// Assim um @export dentro de @if/@for só vale se o ramo for escolhido.
-func PExport(file *CarlaFile, start Token) {
-	t := file.Next()
-	kind, end := "", t
-	var names []string
-
-	switch t.Lex {
-	case "*":
-		kind = "all"
-		if n := peek(file); n.Lex == "except" {
-			file.Next()
-			kind = "except"
-			names, end = exportNames(file, expectLex(file, "{", errExport))
-		}
-	case "{":
-		kind = "list"
-		names, end = exportNames(file, t)
-	default:
-		DefaultOutputs.Fatal(errExport)
-	}
-
-	if n := peek(file); n.Lex == ";" {
-		end = file.Next()
-	}
-
-	code := `@_exported "` + strings.Join(append([]string{kind}, names...), " ") + `"`
-	replaceKeep(file, start, span(end, 1), code)
-}
-
-// exportNames lê `a, b, c }` (open já foi consumido) e devolve os nomes e o `}`.
-func exportNames(file *CarlaFile, open Token) ([]string, Token) {
-	toks, closing := readGroup(file, open)
-
-	var names []string
-	for i, t := range toks {
-		if i%2 == 1 {
-			if t.Lex != "," {
-				DefaultOutputs.Fatal(errExport)
-			}
-			continue
-		}
-		if t.Kind != KIdentifier || t.Lex == "*" || strings.HasPrefix(t.Lex, "@") {
-			DefaultOutputs.Fatal(errExport)
-		}
-		names = append(names, t.Lex)
-	}
-	return names, closing
-}
-
-func parseExported(quoted string) exportStmt {
-	fields := strings.Fields(trimQuotes(quoted))
-
-	st := exportStmt{all: fields[0] != "list", names: map[string]bool{}}
-	for _, name := range fields[1:] {
-		st.names[name] = true
-	}
-	return st
-}
+// ---------------------------------------------------------------- forward references
 
 // ftok é um token do passo final (que não depende do lexer do Carla).
 type ftok struct {
@@ -3216,8 +2841,7 @@ type ftok struct {
 }
 
 // maskComments troca comentários (`--`, `//` e `/* */`) por espaços, sem
-// mexer no tamanho nem nas quebras de linha, para o texto dentro deles não
-// contar como uso de função.
+// mexer no tamanho nem nas quebras de linha.
 func maskComments(text string) []byte {
 	b := []byte(text)
 	n := len(b)
@@ -3299,50 +2923,6 @@ func scanFnTokens(src []byte) []ftok {
 	return toks
 }
 
-// pathStack acompanha, pelos marcadores @pushfile/@popfile, de qual arquivo é o código.
-type pathStack struct{ paths []string }
-
-func (s *pathStack) push(p string) { s.paths = append(s.paths, p) }
-func (s *pathStack) top() string   { return s.paths[len(s.paths)-1] }
-func (s *pathStack) has(p string) bool {
-	return slices.Contains(s.paths, p)
-}
-
-func (s *pathStack) pop() {
-	if len(s.paths) > 1 {
-		s.paths = s.paths[:len(s.paths)-1]
-	}
-}
-
-// inScoped diz se estamos dentro de uma lib importada com namespace: ela já foi
-// conferida inteira no escopo dela, e o `ns.f` que virou `f` lá não pode ser
-// conferido de novo como uso solto.
-func (s *pathStack) inScoped() bool {
-	for _, p := range s.paths[1:] {
-		if scopedLibs[p] {
-			return true
-		}
-	}
-	return false
-}
-
-// trackFile reconhece `@pushfile "p"` e `@popfile` em toks[i]. Devolve o índice
-// do último token do marcador e se era um marcador.
-func trackFile(toks []ftok, i int, st *pathStack) (int, bool) {
-	switch toks[i].s {
-	case "@pushfile":
-		if i+1 < len(toks) && toks[i+1].kind == 's' && len(toks[i+1].s) >= 2 {
-			st.push(trimQuotes(toks[i+1].s))
-			return i + 1, true
-		}
-		return i, true
-	case "@popfile":
-		st.pop()
-		return i, true
-	}
-	return i, false
-}
-
 // fnDefAt reconhece `id = fn (` com toks[i] sendo o `fn`.
 func fnDefAt(toks []ftok, i int) (string, bool) {
 	if i < 2 || i+1 >= len(toks) || toks[i].kind != 'i' || toks[i].s != "fn" {
@@ -3355,7 +2935,7 @@ func fnDefAt(toks []ftok, i int) (string, bool) {
 }
 
 const (
-	unfoldKeyword = "unfold" // começa cada forward reference gerada
+	unfoldKeyword = "unfold"  // começa cada forward reference gerada
 	unfoldsFile   = "unfolds" // arquivo falso (@pushfile) que embrulha todas elas
 )
 
@@ -3374,7 +2954,7 @@ func joinFtoks(toks []ftok) string {
 
 // declStart acha onde começa a declaração da função: o primeiro token depois
 // do fim da anterior (`;`, `{`, `}`) ou de um marcador (@pushfile, @popfile,
-// @_exported, @addlines). id é o índice do nome da função.
+// @addlines). id é o índice do nome da função.
 func declStart(toks []ftok, id int) int {
 	j := id - 1
 
@@ -3384,7 +2964,7 @@ func declStart(toks []ftok, id int) int {
 		switch {
 		case t.s == ";" || t.s == "{" || t.s == "}" || t.s == "@popfile":
 			return j + 1
-		case t.kind == 's' && j > 0 && (toks[j-1].s == "@pushfile" || toks[j-1].s == "@_exported"):
+		case t.kind == 's' && j > 0 && toks[j-1].s == "@pushfile":
 			return j + 1
 		case t.kind == 'n' && j > 0 && (toks[j-1].s == "@addlines" ||
 			(toks[j-1].s == "-" && j > 1 && toks[j-2].s == "@addlines")):
@@ -3396,7 +2976,6 @@ func declStart(toks []ftok, id int) int {
 
 // typeKeywords são as palavras que declaram um tipo: o identificador logo
 // depois delas (`using Nome = ...;`, `struct Nome { }`...) é um tipo do arquivo.
-// Se o Carla ganhar outra forma de declarar tipo, é só acrescentar aqui.
 var typeKeywords = map[string]bool{"using": true, "struct": true, "enum": true, "union": true}
 
 // typeDeclAt reconhece uma declaração de tipo em toks[i] e devolve o nome dele.
@@ -3424,9 +3003,7 @@ func opensExtend(toks []ftok, i int) bool {
 }
 
 // topLevelEnds devolve, para cada token, o byte onde termina a declaração de
-// nível de cima que o contém: o `;` fora de { }, ou o `}` que fecha o bloco
-// (junto com o `;` colado depois dele, se houver). É onde dá para inserir
-// código sem partir uma declaração ao meio. size é o tamanho do texto.
+// nível de cima que o contém. size é o tamanho do texto.
 func topLevelEnds(toks []ftok, size int) []int {
 	ends := make([]int, len(toks))
 	start, depth := 0, 0
@@ -3466,12 +3043,9 @@ type forward struct {
 }
 
 // forwardDecl monta `unfold TIPO id = fn(params);` a partir da definição
-// `TIPO id = fn(params) ...` (toks[i] é o `fn`): o tipo de retorno é tudo o que
-// vem antes do nome, na mesma declaração. Devolve também onde ela deve entrar:
-// logo depois da declaração do último tipo do arquivo (typeEnd) que a
-// assinatura usa, ou 0 (o topo) se ela só usa tipos que o arquivo não declara
-// (os primitivos); `[]dyn` conta como um uso de `string`. Devolve false se for só uma declaração (`fn(...);`, que já
-// é uma forward reference) ou se faltar o `)`.
+// `TIPO id = fn(params) ...` (toks[i] é o `fn`) e devolve onde ela deve entrar:
+// logo depois da declaração do último tipo do arquivo que a assinatura usa, ou
+// 0 (o topo). `[]dyn` conta como um uso de `string`.
 func forwardDecl(toks []ftok, i int, id string, typeEnd map[string]int) (string, int, bool) {
 	end := -1
 	for j, depth := i+1, 0; j < len(toks) && end < 0; j++ {
@@ -3520,68 +3094,51 @@ func forwardDecl(toks []ftok, i int, id string, typeEnd map[string]int) (string,
 	return head + " " + id + " = " + joinFtoks(toks[i:end+1]) + ";\n", pos, true
 }
 
-// finalizeFunctions é o passo final de um arquivo já totalmente expandido
-// (base é o caminho dele; root, se é o arquivo principal):
+// finalizeFunctions é o passo final do arquivo principal já expandido: copia a
+// assinatura de cada função do nível de cima (fora de qualquer { }, inclusive
+// de `namespace x { }`) como forward reference. Ela vai para o topo ou, se a
+// assinatura usa tipos declarados no arquivo, logo depois da declaração do
+// último deles:
 //
-//  1. registra as funções de cada arquivo e lê (e remove) os @export;
-//  2. troca `ns.f` por `f`, conferindo que f foi exportada;
-//  3. recusa o uso solto de função de outro arquivo: sempre, se a lib foi
-//     importada com namespace; se não foi exportada, nos imports sem namespace;
-//  4. no arquivo principal, copia a assinatura de cada função do nível de
-//     cima (fora de qualquer { }) como forward reference. Ela vai para o
-//     topo ou, se a assinatura usa tipos declarados no arquivo, logo depois
-//     da declaração do último deles:
+//	@pushfile "unfolds"
+//	unfold void a = fn();
+//	@popfile
 //
-//     @pushfile "unfolds"
-//     unfold void a = fn();
-//     @popfile
-//
-//     O bloco é um arquivo falso: este passo ignora tudo o que está dentro dele.
-func finalizeFunctions(content []byte, base string, root bool) []byte {
+// Visibilidade de funções e namespaces não são conferidos aqui: é o Carla que decide.
+func finalizeFunctions(content []byte) []byte {
 	text := string(content)
 	toks := scanFnTokens(maskComments(text))
+	ends := topLevelEnds(toks, len(text))
 
-	if root {
-		getFnLib(base).Open = true
-	}
-
-	type edit struct {
-		start, end int
-		repl       string
-	}
-	var edits []edit
-
-	type check struct {
-		lib   *FnLib
-		names map[string]bool
-	}
-	var checks []check
-
-	// 1) funções e @export
-	st := &pathStack{paths: []string{base}}
-	depth, plain := 0, 0
-	var blocks []bool // para cada { aberto: é um `extend`?
-
-	var ends []int // onde termina a declaração de nível de cima de cada token
-	if root {
-		ends = topLevelEnds(toks, len(text))
-	}
 	typeEnd := map[string]int{} // tipo -> byte onde termina a declaração dele
-
 	var forwards []forward
 	seen := map[string]bool{}
 
+	var files []string // pilha dos @pushfile, só para pular o "unfolds"
+	depth, plain := 0, 0
+	var blocks []bool // para cada { aberto: é um `extend`?
+
 	for i := 0; i < len(toks); i++ {
-		if j, ok := trackFile(toks, i, st); ok {
-			i = j
+		t := toks[i]
+
+		switch t.s {
+		case "@pushfile":
+			if i+1 < len(toks) && toks[i+1].kind == 's' && len(toks[i+1].s) >= 2 {
+				files = append(files, trimQuotes(toks[i+1].s))
+				i++
+			}
+			continue
+		case "@popfile":
+			if n := len(files); n > 0 {
+				files = files[:n-1]
+			}
 			continue
 		}
 
-		if st.top() == unfoldsFile {
+		if n := len(files); n > 0 && files[n-1] == unfoldsFile {
 			continue // forward references: completamente ignoradas
 		}
 
-		t := toks[i]
 		if t.kind == 'p' {
 			switch t.s {
 			case "{":
@@ -3605,150 +3162,25 @@ func finalizeFunctions(content []byte, base string, root bool) []byte {
 			continue
 		}
 
-		// tipos do nível de cima (e filhos de `extend`, que ficam no fim dele)
-		if name, ok := typeDeclAt(toks, i); ok {
-			if plain == 0 {
-				lib := getFnLib(st.top())
-				lib.Types[name] = true
-
-				if !slices.Contains(typeOwners[name], lib.Path) {
-					typeOwners[name] = append(typeOwners[name], lib.Path)
-				}
-			}
-			if root && plain == 0 {
-				typeEnd[name] = ends[i]
-			}
+		if name, ok := typeDeclAt(toks, i); ok && plain == 0 {
+			typeEnd[name] = ends[i]
 		}
 
-		if t.s == "@_exported" && i+1 < len(toks) && toks[i+1].kind == 's' {
-			stmt := parseExported(toks[i+1].s)
-			lib := getFnLib(st.top())
-
-			lib.Stmts = append(lib.Stmts, stmt)
-			checks = append(checks, check{lib, stmt.names})
-			edits = append(edits, edit{t.start, toks[i+1].end, ""})
-
-			i++
+		if depth != 0 {
 			continue
 		}
-
 		if id, ok := fnDefAt(toks, i); ok {
-			lib := getFnLib(st.top())
-			lib.IDs[id] = true
-
-			if !slices.Contains(fnOwners[id], lib.Path) {
-				fnOwners[id] = append(fnOwners[id], lib.Path)
-			}
-
-			if root && depth == 0 {
-				if decl, pos, ok := forwardDecl(toks, i, id, typeEnd); ok && !seen[decl] {
-					seen[decl] = true
-					forwards = append(forwards, forward{pos, decl})
-				}
+			if decl, pos, ok := forwardDecl(toks, i, id, typeEnd); ok && !seen[decl] {
+				seen[decl] = true
+				forwards = append(forwards, forward{pos, decl})
 			}
 		}
 	}
 
-	for _, c := range checks {
-		for name := range c.names {
-			if !c.lib.IDs[name] {
-				fatalf("@export: '%s' isn't a function declared in %s", name, c.lib.Path)
-			}
-		}
+	if len(forwards) == 0 {
+		return content
 	}
 
-	// 2) e 3) namespaces e uso solto
-	st = &pathStack{paths: []string{base}}
-	for i := 0; i < len(toks); i++ {
-		if j, ok := trackFile(toks, i, st); ok {
-			i = j
-			continue
-		}
-
-		if st.top() == unfoldsFile {
-			continue
-		}
-
-		t := toks[i]
-		if t.kind != 'i' {
-			continue
-		}
-
-		member := i > 0 && toks[i-1].s == "." && !(i > 1 && toks[i-2].s == ".")
-
-		// `"texto"::f(...)`, `T::f(...)`: o `::` chega aqui como dois `:` colados.
-		// Só é membro (ignorado) quando é uma chamada; `::f` sem `(` é uso
-		// comum: segue as regras de namespace/export.
-		if i > 1 && toks[i-1].s == ":" && toks[i-2].s == ":" && toks[i-1].start == toks[i-2].end {
-			member = i+1 < len(toks) && toks[i+1].s == "("
-		}
-
-		// ns.f  (o Norn já trocou `ns` pelo id interno da lib)
-		if mod := nsLibs[t.s]; mod != nil && !member &&
-			i+2 < len(toks) && toks[i+1].s == "." && toks[i+2].kind == 'i' {
-
-			name := toks[i+2].s
-
-			if lib := findFn(mod.Path, name, map[string]bool{}); lib != nil {
-				if !st.has(lib.Path) && !lib.exposed(name) {
-					fatalf("'%s' isn't exported by '%s' (add it to an @export)", name, libName(lib.Path))
-				}
-
-				edits = append(edits, edit{t.start, toks[i+2].end, name})
-				i += 2
-			} else if findType(mod.Path, name, map[string]bool{}) != nil {
-				// `ns.Tipo` -> `Tipo` (tipos não passam pelo @export)
-				edits = append(edits, edit{t.start, toks[i+2].end, name})
-				i += 2
-			}
-			continue
-		}
-
-		if member || st.inScoped() {
-			continue
-		}
-
-		owners := append(slices.Clone(fnOwners[t.s]), typeOwners[t.s]...)
-		if len(owners) == 0 || slices.ContainsFunc(owners, st.has) {
-			continue // não é função de arquivo nenhum, ou é do arquivo em que estamos
-		}
-
-		cur := st.top()
-		for _, p := range owners {
-			lib := fnLibs[p]
-
-			kind := "function"
-			if !lib.IDs[t.s] {
-				kind = "type"
-			}
-
-			switch {
-			case lib.Open:
-			case lib.Namespaced:
-				uses := make([]string, len(lib.Aliases))
-				for k, a := range lib.Aliases {
-					uses[k] = a + "." + t.s
-				}
-				fatalf("%s '%s' belongs to the lib '%s' and can only be used through a namespace (%s)",
-					kind, t.s, libName(p), strings.Join(uses, ", "))
-			case lib.IDs[t.s] && !lib.exposed(t.s):
-				fatalf("function '%s' of '%s' isn't exported (add it to an @export)", t.s, libName(p))
-			case !sees(cur, p):
-				var by []string
-				for importer, set := range fnImports {
-					if set[p] {
-						by = append(by, libName(importer))
-					}
-				}
-				slices.Sort(by)
-				fatalf("%s '%s' belongs to '%s', which '%s' doesn't import (it was imported by: %s): import it explicitly, or make the importer reexport it with `our ..@import(...)`",
-					kind, t.s, libName(p), libName(cur), strings.Join(by, ", "))
-			}
-		}
-	}
-
-	// 4) forward references: no topo (só tipos primitivos) ou logo depois da
-	//    declaração do último tipo que usam; cada grupo no arquivo falso
 	groups := map[int][]string{}
 	var positions []int
 	for _, f := range forwards {
@@ -3757,33 +3189,19 @@ func finalizeFunctions(content []byte, base string, root bool) []byte {
 		}
 		groups[f.pos] = append(groups[f.pos], f.decl)
 	}
+	slices.Sort(positions)
 
+	var out strings.Builder
+	last := 0
 	for _, pos := range positions {
+		out.WriteString(text[last:pos])
+
 		block := pushFile(unfoldsFile) + strings.Join(groups[pos], "") + popFile
 		if pos > 0 {
 			block = " " + block
 		}
-		edits = append(edits, edit{pos, pos, block})
-	}
-
-	if len(edits) == 0 {
-		return content
-	}
-
-	// uma inserção (start == end) vem antes de uma troca que começa no mesmo ponto
-	slices.SortStableFunc(edits, func(a, b edit) int {
-		if a.start != b.start {
-			return a.start - b.start
-		}
-		return (a.end - a.start) - (b.end - b.start)
-	})
-
-	var out strings.Builder
-	last := 0
-	for _, e := range edits {
-		out.WriteString(text[last:e.start])
-		out.WriteString(e.repl)
-		last = e.end
+		out.WriteString(block)
+		last = pos
 	}
 	out.WriteString(text[last:])
 
@@ -3818,13 +3236,7 @@ func quoteStr(s string) string {
 	return b.String()
 }
 
-// PAssert trata `@assert CONDIÇÃO;` e `@assert CONDIÇÃO "mensagem";`. A
-// condição tem a mesma sintaxe do @if. Se for falsa a compilação para; se for
-// verdadeira a linha some.
-//
-// Atenção: strings vizinhas são juntadas antes (ver mergeStrings), então se a
-// condição terminar em uma string, separe a mensagem com vírgula:
-// `@assert X eq "a", "mensagem";`.
+// PAssert trata `@assert CONDIÇÃO;` e `@assert CONDIÇÃO, "mensagem";`.
 func PAssert(file *CarlaFile, start Token) {
 	toks, semi := readUntilSemi(file)
 
@@ -3840,8 +3252,7 @@ func PAssert(file *CarlaFile, start Token) {
 }
 
 // PEmbed trata `@embed("./arquivo")`: vira o conteúdo do arquivo como um
-// literal de string. O caminho é relativo à pasta do arquivo principal, como
-// nos imports.
+// literal de string.
 func PEmbed(file *CarlaFile, start Token) {
 	AssertExpect(file, errEmbed, KLeftParen)
 	str := AssertExpect(file, errEmbed, KString)
@@ -3872,10 +3283,7 @@ func isPaste(file *CarlaFile, data Token) bool {
 	return next.Lex == "#" && next.Line == data.Line && glued(data, next)
 }
 
-// PPaste trata `a ## b` solto no código: cola os dois lados, `ab`. As duas
-// pontas precisam ser identificador ou número, e são expandidas antes (se `a`
-// é um @define, vale o valor dele). Dentro de @define, @for, @zip e @match o
-// `##` também funciona: lá ele cola os pedaços da expansão.
+// PPaste trata `a ## b` solto no código: cola os dois lados, `ab`.
 func PPaste(file *CarlaFile, data, prev Token) {
 	file.Next() // o segundo '#'
 	next := peek(file)
@@ -3902,7 +3310,6 @@ func isEscape(file *CarlaFile, data Token) bool {
 }
 
 // escapeAhead diz se os próximos dois tokens são `\@diretiva`, sem consumi-los.
-// Serve para as diretivas que leem o token seguinte antes de a barra chegar ao Runner.
 func escapeAhead(file *CarlaFile) bool {
 	a := file.Next()
 	if a.Lex != `\` {
@@ -3919,12 +3326,8 @@ func escapeAhead(file *CarlaFile) bool {
 
 // isMember diz se o token atual é o nome logo depois de um `.` ou de um `::`
 // (`a.f`, `"texto"::f(...)`): esse nome pertence ao que está antes dele, então
-// nunca é trocado por um define/macro/const nem tratado como `ns.nome`. O
-// lexer pode entregar o `::` como um token só ou como dois `:` colados.
-//
-// Com `::` isso só vale quando é uma chamada (`::abc(`). Sem `(` (`::abc`) o
-// nome é um identificador comum: é expandido e segue as regras de namespace.
-// Com `.` vale sempre, chamada ou não.
+// nunca é trocado por um define/macro/const. Com `::` isso só vale quando é
+// uma chamada (`::abc(`); com `.` vale sempre.
 func isMember(file *CarlaFile, prev, prev2 Token) bool {
 	switch prev.Lex {
 	case ".":
@@ -3952,9 +3355,6 @@ func dispatchIdentifier(file *CarlaFile, data, prev Token, member bool) {
 	case "@undef":
 		PUndef(file, data)
 		return
-	case "@export":
-		PExport(file, data)
-		return
 	case "@assert":
 		PAssert(file, data)
 		return
@@ -3978,36 +3378,24 @@ func dispatchIdentifier(file *CarlaFile, data, prev Token, member bool) {
 		return
 	}
 
-	if !member && !slices.Contains(noDefineAfter, prev.Lex) {
-		if target, ok := Defines[data.Lex]; ok {
-			replace(file, data, span(data, len(data.Lex)), target)
-			return
-		}
-		if m, ok := Macros[data.Lex]; ok && expandMacro(file, m, data, data) {
-			return
-		}
+	if member || slices.Contains(noDefineAfter, prev.Lex) {
+		return
 	}
-
-	if !member {
-		PNamespaceMember(file, data)
+	if target, ok := Defines[data.Lex]; ok {
+		replace(file, data, span(data, len(data.Lex)), target)
+		return
+	}
+	if m, ok := Macros[data.Lex]; ok {
+		expandMacro(file, m, data, data)
 	}
 }
 
 // ---------------------------------------------------------------- resolução em passada única (gap buffer)
 
-// pathNode é um nó da pilha imutável de arquivos (@pushfile/@popfile): copiar
-// o estado do Runner é O(1).
-type pathNode struct {
-	path   string
-	parent *pathNode
-}
-
 // scanState é tudo o que o ResolveFile carrega de um token para o outro.
 type scanState struct {
 	pos         posT
 	line        lineT
-	ns          nsTracker
-	files       *pathNode
 	prev, prev2 Token
 }
 
@@ -4140,12 +3528,9 @@ func quoteOf(t Token) byte {
 // mergeStrings agenda a junção de literais de string vizinhos, como no C:
 //
 //	"aaaa" "bbb"      ->  "aaaabbb"
-//	"aaaa" \ "bbb"    ->  "aaaa\nbbb"     (a `\` entre elas vira uma quebra de linha)
+//	"aaaa" \ "bbb"    ->  "aaaa\nbbb"
 //
-// Vale para qualquer string do código (argumentos de @import/@embed, itens de
-// @for/@zip, @assert, etc.), com qualquer espaço ou quebra de linha no meio.
-// Só junta strings com as mesmas aspas. Os `@pushfile "path"` internos não são
-// tocados.
+// Os `@pushfile "path"` internos não são tocados.
 func mergeStrings(file *CarlaFile, prev Token) {
 	for {
 		first := file.Next()
@@ -4167,14 +3552,12 @@ func mergeStrings(file *CarlaFile, prev Token) {
 		for {
 			a := file.Next()
 
-			// "a" "b"
 			if quoteOf(a) == q {
 				body.WriteString(trimQuotes(a.Lex))
 				last, merged = a, true
 				continue
 			}
 
-			// "a" \ "b"
 			if a.Lex == `\` {
 				b := file.Next()
 				if quoteOf(b) == q {
@@ -4215,10 +3598,8 @@ func ResolveFile(file *CarlaFile) []byte {
 
 	gb := gapBuf{file: file}
 	var (
-		ns          nsTracker
-		files       = &pathNode{path: resolveBase}
 		prev, prev2 Token
-		prevSnap    = scanState{pos: 0, line: 0, files: files}
+		prevSnap    = scanState{}
 		inRun       bool
 		runSnap     scanState
 	)
@@ -4229,10 +3610,7 @@ func ResolveFile(file *CarlaFile) []byte {
 			top := file.back[n-1]
 			pos, line = top.Offset, top.Line
 		}
-		cur := scanState{
-			pos: pos, line: line,
-			ns: ns, files: files, prev: prev, prev2: prev2,
-		}
+		cur := scanState{pos: pos, line: line, prev: prev, prev2: prev2}
 
 		safePos := prevSnap.pos
 		if inRun {
@@ -4245,21 +3623,6 @@ func ResolveFile(file *CarlaFile) []byte {
 			gb.commit(file.Length)
 			return file.Content[:gb.gapStart]
 		}
-
-		curFile = files.path
-		switch data.Lex {
-		case "@pushfile":
-			if n := peek(file); n.Kind == KString {
-				files = &pathNode{path: trimQuotes(n.Lex), parent: files}
-			}
-		case "@popfile":
-			if files.parent != nil {
-				files = files.parent
-			}
-		}
-
-		curNS = ns.current()
-		ns.feed(data)
 
 		isEsc := isEscape(file, data)
 		isPst := !isEsc && isPaste(file, data)
@@ -4282,7 +3645,7 @@ func ResolveFile(file *CarlaFile) []byte {
 				case KNullptr:
 					PNullptr(file, data)
 				case KDettach:
-					PDettach(file, data, false)
+					PDettach(file, data)
 				case KIdentifier:
 					dispatchIdentifier(file, data, prev, member)
 				}
@@ -4310,7 +3673,6 @@ func ResolveFile(file *CarlaFile) []byte {
 
 			file.Position, file.Line = snap.pos, snap.line
 			file.back = nil
-			ns, files = snap.ns, snap.files
 			prev, prev2 = snap.prev, snap.prev2
 			prevSnap = snap
 			inRun = false
@@ -4331,7 +3693,7 @@ func ResolveFile(file *CarlaFile) []byte {
 }
 
 func ResolveText(path, text string) []byte {
-	return resolveScoped(path, text, newExports(""))
+	return resolveScoped(path, text, newExports())
 }
 
 func Parser(info *Info) []byte {
@@ -4339,21 +3701,11 @@ func Parser(info *Info) []byte {
 	Defines = map[string]string{}
 	Macros = map[string]*Macro{}
 	Matches = map[string][]*MatchRule{}
-	nsLibs = map[string]*Exports{}
-	ourExports, curNS = newExports(""), nil
-	libCache = map[string]*Exports{}
+	ourExports = newExports()
+	libCache = map[string]*libEntry{}
 	alreadyDidImport = map[string]bool{}
-	usedIDs = map[string]bool{}
 	expansions = 0
-	fnLibs = map[string]*FnLib{}
-	fnOwners = map[string][]string{}
-	scopedLibs = map[string]bool{}
-	fnImports = map[string]map[string]bool{}
-	fnReexports = map[string]map[string]bool{}
-	typeOwners = map[string][]string{}
-	libByID = map[string]*Exports{}
-	curFile, resolveBase = info.Main, info.Main
 
 	file := NewCarlaFile(info.Main)
-	return finalizeFunctions(ResolveFile(&file), info.Main, true)
+	return finalizeFunctions(ResolveFile(&file))
 }
