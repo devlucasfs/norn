@@ -2939,6 +2939,11 @@ const (
 	unfoldsFile   = "unfolds" // arquivo falso (@pushfile) que embrulha todas elas
 )
 
+// declModifiers são os modificadores que ficam antes do tipo na definição da
+// função, mas que não pertencem à forward reference: o Carla não os aceita no
+// `unfold` (`export T f = fn(...) {...}` -> `unfold T f = fn(...);`).
+var declModifiers = map[string]bool{"export": true}
+
 // joinFtoks junta tokens do passo final: colados continuam colados, o resto
 // (espaço, quebra de linha, comentário) vira um espaço só.
 func joinFtoks(toks []ftok) string {
@@ -3046,6 +3051,9 @@ type forward struct {
 // `TIPO id = fn(params) ...` (toks[i] é o `fn`) e devolve onde ela deve entrar:
 // logo depois da declaração do último tipo do arquivo que a assinatura usa, ou
 // 0 (o topo). `[]dyn` conta como um uso de `string`.
+//
+// Modificadores no começo da declaração (`export`, ver declModifiers) não
+// entram no `unfold`.
 func forwardDecl(toks []ftok, i int, id string, typeEnd map[string]int) (string, int, bool) {
 	end := -1
 	for j, depth := i+1, 0; j < len(toks) && end < 0; j++ {
@@ -3064,6 +3072,9 @@ func forwardDecl(toks []ftok, i int, id string, typeEnd map[string]int) (string,
 	}
 
 	from := declStart(toks, i-2)
+	for from < i-2 && declModifiers[toks[from].s] {
+		from++
+	}
 	typ := toks[from : i-2]
 
 	pos := 0
