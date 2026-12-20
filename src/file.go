@@ -1,10 +1,5 @@
 package main
 
-import (
-	"fmt"
-	"os"
-)
-
 type ReplaceTokens struct {
 	Start Token
 	End   Token
@@ -23,23 +18,6 @@ type CarlaFile struct {
 	back     []Token
 }
 
-func NewCarlaFile[T any](data T) CarlaFile {
-	var _default CarlaFile
-
-	if IsSame[T, string]() {
-		path := any(data).(string)
-		content, err := os.ReadFile(path)
-
-		if err != nil {
-			DefaultOutputs.Fatal(fmt.Sprintf("Can't read `%s` as a file.", path))
-		}
-
-		return CarlaFile{
-			Position: 0,
-			Length:   uint64(len(content)),
-			Content:  content,
-		}
-	}
-
-	return _default
+func NewCarlaFile(text string) CarlaFile {
+	return CarlaFile{Content: []byte(text), Length: uint64(len(text))}
 }

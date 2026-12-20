@@ -20,9 +20,7 @@ const (
 	KFloat
 	KNil
 	KBool
-	KConst
 	KIdentifier
-	KStart
 	KUncert
 	KNullptr
 	KAuto
@@ -68,10 +66,8 @@ func LexerInit() {
 		newTokenLex("..", KDettach),
 		newTokenLex("=", KSign),
 		newTokenLex(":=", KGenericSign),
-		newTokenLex("const", KConst),
 		newTokenLex("nullptr", KNullptr),
 		newTokenLex("using", KUsing),
-		newTokenLex("@_start", KStart),
 		newTokenLex("@uncert", KUncert),
 		newTokenLex("auto", KAuto),
 		newTokenLex("false", KBool),

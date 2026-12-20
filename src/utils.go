@@ -1,13 +1,6 @@
 package main
 
-import (
-	"reflect"
-	"slices"
-)
-
-func IsSame[T any, U any]() bool {
-	return reflect.TypeOf((*T)(nil)).Elem() == reflect.TypeOf((*U)(nil)).Elem()
-}
+import "slices"
 
 func AssertExpect(file *CarlaFile, err error, kinds ...uint64) Token {
 	data := file.Next()

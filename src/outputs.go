@@ -1,9 +1,6 @@
 package main
 
-import (
-	"fmt"
-	"os"
-)
+import "fmt"
 
 var TokenKindNames = map[uint64]string{
 	KUnknown:     "unknown",
@@ -18,30 +15,24 @@ var TokenKindNames = map[uint64]string{
 	KInteger:     "an integer",
 	KFloat:       "a float",
 	KNil:         "nil",
-	KStart:       "@_start",
 	KUncert:      "@uncert comptime definition",
 	KNullptr:     "a nullptr",
 	KAuto:        "auto",
 	KUsing:       "using",
 	KBool:        "a bool",
-	KConst:       "const",
 	KIdentifier:  "an identifier",
 	KEOF:         "EOF",
 }
+
+// failure é um erro do código processado: interrompe tudo até a borda da API (ver guard).
+type failure string
 
 type defaultOutputs struct{}
 
 var DefaultOutputs defaultOutputs
 
 func (defaultOutputs) Fatal(content any) {
-	switch v := content.(type) {
-	case error:
-		fmt.Println("[Norn] " + v.Error())
-	case string:
-		fmt.Println("[Norn] " + v)
-	}
-
-	os.Exit(FatalOutputCode)
+	panic(failure(fmt.Sprint(content)))
 }
 
 func (defaultOutputs) Expected(found Token, extra error, expected []uint64) {
@@ -70,14 +61,12 @@ func (defaultOutputs) Expected(found Token, extra error, expected []uint64) {
 
 	DefaultOutputs.Fatal(
 		fmt.Errorf(
-			"Was expected %s but was found %s%s in line %d col %d.\n~> %s\n",
+			"%s:%d:%d: was expected %s but was found %s%s.\n~> %s",
+			scope.path, scope.line+int(found.Line), found.Col+1,
 			console,
 			TokenKindNames[found.Kind],
 			suffix,
-			found.Line+1, found.Col+1,
 			msg,
 		),
 	)
-
-	os.Exit(FatalOutputCode)
 }

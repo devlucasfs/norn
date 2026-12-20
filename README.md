@@ -2,32 +2,45 @@
 
 Norn is the [**Carla language**](https://github.com/devlucasfs/carla) official precompiler. When u download Carla, Norn is already downloaded too. 
 
-You can see if the project is using Norn just looking the `target.eva` file.
-```eva
-@precompiler
-' Carla ships with a built-in precompiler that handles the
-' language's native preprocessing features. It is always enabled
-' and cannot be disabled.
-'
-' Configure an additional precompiler below to extend the native
-' preprocessing pipeline with extra capabilities. `norn` is the
-' default extension, but you may replace it with any compatible
-' implementation.
-name: "norn"
-```
+It is a C shared library, `libnorn.so`, that Carla loads. Build it with Go and a C compiler:
 
-as the Eva code says, you can change the precompiler to another one. Or maybe, do your own precompiler.
-
-All you need to do a compatible precompiler, is respect 2 simple things:
-- You need to receive the main file path in the 1th process argument
-- You need to receive the `.e` (output) file path in the 2th process argument
-
-### Simple, right?!
-For example, when Carla runs Norn, Carla do:
 ```sh-session
-norn "main absolute path" "output absolute path"
+sh scripts/x86_64-linux-build.sh      # build/libnorn.so
 ```
 
-That means: That's all you need. 
+## What it does
 
-You can use more arguments, if your project need. But, is recommended custom arguments be defined into the @precompiler namespace on `target.eva` file.
+| Directive | Use |
+| --- | --- |
+| `@define`, `@redef`, `@undef` | Macros |
+| `@match` | Macros with a pattern |
+| `@for`, `@zip` | Repeat code |
+| `@if`, `@elseif`, `@else`, `@assert` | Conditions over macros |
+| `@embed("./file")` | The text of a file, from the folder of the one that uses it |
+
+It also declares each function at the top of its file, so it can be used before its definition.
+
+`@import`, `@outside`, `@_start` and `const` belong to Carla: Norn leaves them as they are.
+
+## Macros between files
+
+Norn handles one file at a time, and Carla tells it when a file starts and ends:
+
+- a file starts with **all** the macros that the one that imports it has at that point, and can define its own with the same names;
+- who imports a file gets only the macros that it marked with `our` (`our @define`, `our @redef`, `our @match`).
+
+## The API
+
+It is in [`src/api.go`](./src/api.go). The functions that return an error give `NULL` when everything went well, and every text that they return has to be freed with `norn_free`.
+
+```c
+void  norn_open(void);                                    // new session, without macros
+char *norn_push(char *path);                              // starts a file
+char *norn_process(char *text, int line, char **out);     // expands a piece of it, which starts at `line`
+char *norn_use(char *path, int our);                      // brings the `our` macros of another file
+char *norn_pop(void);                                     // ends the file
+char *norn_forwards(char *text, char **out);              // adds the declarations of the functions
+void  norn_free(char *text);
+```
+
+The session is global: use it from one thread at a time.
