@@ -2277,7 +2277,7 @@ func POur(file *CarlaFile, our Token) bool {
 }
 
 func PNullptr(file *CarlaFile, data Token) {
-	replace(file, data, peek(file), "\"\" as generic_ptr")
+	replace(file, data, peek(file), ".(nil as generic_ptr)")
 }
 
 // PUncert trata `@uncert(<expressão>)` -> `| <expressão>, error |`.
