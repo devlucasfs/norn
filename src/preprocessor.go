@@ -2877,6 +2877,11 @@ func (g *gapBuf) commit(safePos uint64) {
 		return
 	}
 	n := safePos - g.gapEnd
+	if nl := bytes.LastIndexByte(g.file.Content[g.gapEnd:safePos], '\n'); nl >= 0 {
+		g.file.GapCol = n - 1 - uint64(nl)
+	} else {
+		g.file.GapCol += n
+	}
 	if g.gapStart != g.gapEnd {
 		copy(g.file.Content[g.gapStart:], g.file.Content[g.gapEnd:safePos])
 	}
@@ -3059,7 +3064,7 @@ func ResolveFile(file *CarlaFile) []byte {
 
 	file.Position, file.Line = 0, 0
 	file.Length = uint64(len(file.Content))
-	file.GapStart, file.GapEnd = 0, 0
+	file.GapStart, file.GapEnd, file.GapCol = 0, 0, 0
 	file.back = nil
 
 	gb := gapBuf{file: file}

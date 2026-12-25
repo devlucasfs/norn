@@ -14,6 +14,7 @@ type CarlaFile struct {
 	Line     uint64
 	GapStart uint64
 	GapEnd   uint64
+	GapCol   uint64 // coluna do byte GapStart: o que vem antes dele já está pronto
 	Content  []byte
 	back     []Token
 }

@@ -80,9 +80,9 @@ func getCol(file *CarlaFile, start uint64) uint64 {
 	col := uint64(0)
 
 	for i := start; i > 0; {
-		if file.GapEnd > file.GapStart && i == file.GapEnd {
-			i = file.GapStart
-			continue
+		// uma expansão é uma linha só, que pode ser enorme: não volta até o começo dela
+		if i == file.GapEnd {
+			return col + file.GapCol
 		}
 		if file.Content[i-1] == '\n' {
 			break
